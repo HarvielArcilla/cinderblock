@@ -30,7 +30,7 @@ pub struct Dataflow<'a> {
 impl<'a> Dataflow<'a> {
     pub fn new(worker: &'a mut Worker) -> Self {
         let changes = Rc::new(RefCell::new(Vec::new()));
-        let mut probe = Handle::new();
+        let probe = Handle::new();
         let seen = changes.clone();
         let (sources, bases, inputs) = worker.dataflow::<u64, _, _>(|scope| {
             let (a, sources) = scope.new_collection::<u32, isize>();
