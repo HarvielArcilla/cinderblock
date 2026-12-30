@@ -1,0 +1,79 @@
+//! A hash table of numbers, for whoever knows what they stand for.
+
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    hash: u32,
+    /// One higher than the number, so that zero is an empty slot.
+    id: u32,
+}
+
+/// An open hash table that leaves the items to their owner, and stores only the hash
+/// and the number of each. Slots are in the order of the hashes, apart from what gets
+/// in the way, so the table can grow by any factor without looking at an item.
+pub(crate) struct Table {
+    slots: Vec<Slot>,
+    len: usize,
+}
+
+impl Table {
+    pub fn new() -> Self {
+        Table { slots: vec![Slot::default(); 16], len: 0 }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.slots.capacity() * size_of::<Slot>()
+    }
+
+    /// Where an item would be if nothing were in the way.
+    fn home(&self, hash: u32) -> usize {
+        ((hash as u64 * self.slots.len() as u64) >> 32) as usize
+    }
+
+    fn after(&self, i: usize) -> usize {
+        if i + 1 == self.slots.len() {
+            0
+        } else {
+            i + 1
+        }
+    }
+
+    /// The slot of the item with this hash that `is` the one, or the empty slot where
+    /// it belongs.
+    fn find(&self, hash: u32, is: impl Fn(u32) -> bool) -> usize {
+        let mut i = self.home(hash);
+        loop {
+            let s = &self.slots[i];
+            if s.id == 0 || s.hash == hash && is(s.id - 1) {
+                return i;
+            }
+            i = self.after(i);
+        }
+    }
+
+    pub fn get(&self, hash: u32, is: impl Fn(u32) -> bool) -> Option<u32> {
+        self.slots[self.find(hash, is)].id.checked_sub(1)
+    }
+
+    fn put(&mut self, slot: Slot) {
+        let mut i = self.home(slot.hash);
+        while self.slots[i].id != 0 {
+            i = self.after(i);
+        }
+        self.slots[i] = slot;
+    }
+
+    /// Adds an item that is not there yet.
+    pub fn insert(&mut self, hash: u32, id: u32) {
+        // Between 60 and 75 percent full.
+        if (self.len + 1) * 4 > self.slots.len() * 3 {
+            self.resize(self.slots.len() * 5 / 4);
+        }
+        self.put(Slot { hash, id: id + 1 });
+        self.len += 1;
+    }
+
+    fn resize(&mut self, size: usize) {
+        let old = std::mem::replace(&mut self.slots, vec![Slot::default(); size]);
+        old.into_iter().filter(|s| s.id != 0).for_each(|s| self.put(s));
+    }
+}

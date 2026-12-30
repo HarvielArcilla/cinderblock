@@ -1,0 +1,21 @@
+[package]
+name = "cinderblock"
+version = "0.1.0"
+edition = "2021"
+description = "A database that knows what everything is based on."
+authors = ["Harviel Arcilla"]
+license = "Apache-2.0"
+repository = "https://github.com/HarvielArcilla/cinderblock"
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "cinderblock"
+path = "src/bin/cinderblock.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[profile.release]
+debug = 1

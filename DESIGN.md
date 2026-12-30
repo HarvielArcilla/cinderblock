@@ -1,0 +1,183 @@
+# Cinderblock: design
+
+Work in progress. The proofs, a first engine in Rust and a server exist. For commands and measurements, see the [README](README.md).
+
+Cinderblock is a database that keeps track of what each item is based on. When a source is removed or replaced,
+everything that has no basis left becomes void, and nothing else changes.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| **Item** | Anything that is stored. Cinderblock does not interpret it |
+| **Source** | An item that was added directly and is not based on anything |
+| **Basis** | A set of items that another item is based on. An item can have more than one, and any one is enough |
+| **Version** | One state of the content of an item. A basis refers to exact versions |
+| **Valid** | A source, or an item with a basis whose items are all valid. Items that are only based on each other are not valid |
+| **Void** | An item that was valid and no longer has such a basis |
+
+An item is *removed* by a user, *replaced* by a newer version, and *void* as a consequence. A void item is kept, and becomes
+valid again when its basis does.
+
+## Algorithm
+
+Each item stores its *place*: the time at which it first became valid. A basis is *early* if its inputs are valid and have
+earlier places than its item. Each item stores the number of its early bases, and each basis the number of its inputs that
+are void. ([`Engine.lean`](proofs/Cinderblock/Engine.lean))
+
+1. **Sink.** Follow the uses of what was removed. For each early basis that breaks, lower the count of its item by one. At
+   zero, the item becomes void, and its uses are followed in the same way.
+2. **Rise.** Check what became void in step 1, and what got a new basis. If all inputs of some basis are valid, the item
+   is valid again, and its uses are followed.
+
+Plain counting is wrong if items form a loop, as they keep each other valid (`counting_fails_in_loops`). Places cannot
+decrease all the way around a loop, so early bases never form one. This makes counting safe without a search for other
+support. Loops need no separate algorithm.
+
+### What is proved
+
+59 theorems in total, without `sorry` or additional axioms. The most important ones:
+
+| Property | Theorem |
+|---|---|
+| After any update, with any loops, exactly the right items are valid | `update_is_exact`, `Good.exact` |
+| It always ends | `sink` and `rise` are total functions in Lean |
+| Removal takes one step per item in the request, and one per use of an item that `sink` voids. The size of the database does not matter. The same holds for `rise` | `sink_cost`, `rise_cost` |
+| This is at most k steps per basis that breaks, for at most k inputs per basis | `removal_is_near_optimal` |
+| If no basis is late, only items that lose their last basis are voided, and `rise` has nothing to do | `no_wasted_work` |
+| If each basis is recorded together with its item, no basis is ever late | `order_lasts`, `Ordered.none_late` |
+| A removal that is undone leaves no trace. The order of updates does not matter | `history_does_not_matter` |
+| `WHY` ends at sources and never goes in circles | `why_ends` |
+| The stored count stays right with one subtraction per use | `count_is_kept` |
+
+The model was also run on 6,000 random updates with loops, each of them undone once. All results were equal to those of a
+computation from scratch (`proofs/TestEngine.lean`).
+
+### In what sense it is optimal
+
+- An engine that knows which bases are intact has to change each basis that breaks. If no basis is late, Cinderblock does at
+  most k times as much. This lower bound is an argument about what has to be written. It is not a theorem about all
+  possible data structures.
+- With late bases, `sink` can void items that `rise` then brings back. The cost is still bounded by the uses of these items.
+- For arbitrary loops, no algorithm is known to be fast in general, and there are conditional lower bounds (OMv conjecture,
+  Henzinger et al., STOC 2015).
+
+## Optimizations
+
+| Optimization | Effect | Evidence |
+|---|---|---|
+| Count only early bases | No search for other support, and loops are safe | Proved |
+| Keep the place of a void item | No late bases after removal and return. Without it, 7% to 47% of the voided items were voided in vain, and it took 3% to 52% more steps | Proved and simulated |
+| Store identical sets of inputs once | h items with the same k inputs take k + h entries and steps instead of k · h | `sharing_changes_nothing`. The savings depend on the data |
+| Removal and replacement in one update | An item that gets a new basis at once is not reported as void | `update_is_exact` covers mixed updates |
+| Graph in memory, content on disk | No disk reads to find out what becomes void | See below |
+
+Rejected:
+
+- **Moving items to a new place when they get a late basis.** With 5% late bases, this saved at most 14% of the steps, not
+  including the cost of moving. Not worth the complexity.
+- **Storing the sources of each item.** This can take 2ⁿ sets where 4n + 1 bases suffice (`sets_of_sources_explode`).
+- **Processing in order with a priority queue.** Counting gives the same result in any order, without the factor log n.
+
+## Simulation of the algorithm
+
+Eight workloads with 25,000 to 95,000 items. Steps count the visits of bases.
+
+| Workload | Steps per void item, no late bases | With 5% late bases | Voided in vain, 5% late |
+|---|---|---|---|
+| Security advisories | 1.1 | 1.8 | 13% |
+| AI agent memory | 3.8 | 4.8 | 9% |
+| Data and ML lineage | 1.8 | 2.2 | 8% |
+| Access grants | 3.2 | 4.4 | 12% |
+| Compliance evidence | 1.5 | 1.7 | 5% |
+| Medical evidence | 3.0 | 3.4 | 5% |
+| Supplier certificates | 1.6 | 2.1 | 7% |
+| Threat intelligence | 2.2 | 2.6 | 7% |
+
+Without late bases, nothing was voided in vain. The graphs are invented and do not replace a test with real data.
+
+## Storage
+
+| Part | Place |
+|---|---|
+| Ids, bases, uses, places, counts | Memory, in flat arrays with 32-bit numbers instead of pointers |
+| Every change of the graph | Log on disk, written before the reply. Snapshots for a fast start |
+| Content of each version | Files on disk that are only appended to, found by position |
+| When each item became valid or void, and by which update | Disk, by item. Answers `WHY ... AS OF` |
+
+Measured: 85 to 160 bytes per item for the graph, and 60 to 80 more for the key and version. With 32-bit numbers, one graph is
+limited to about 2 billion items and 4 billion entries. Snapshots, and the history of what was valid when, are not built yet.
+
+One thread changes the graph, so that updates have a clear order. Content is read by other threads. A dry run is an update
+that is undone from a list of changes.
+
+### If the graph outgrows memory
+
+[`OnDisk.lean`](proofs/Cinderblock/OnDisk.lean) has an algorithm for graphs without loops that goes through the affected items in
+order, and reads each block once. On every disk, it reads at most as many blocks as any correct deterministic algorithm that
+keeps nothing in memory, plus one per item in the request (`sweep_is_optimal`). For large removals, it needed 1.3 to 185
+times fewer reads than a plain cascade in the simulation. For small ones, there was no difference. It is not planned for the
+first version.
+
+## Use cases
+
+| Use case | Item | Based on | Removed or replaced |
+|---|---|---|---|
+| Security advisories | This deployment is vulnerable | Advisory, package version, image | Advisory withdrawn or corrected |
+| Threat intelligence | This address is hostile | Reports from feeds | A feed turns out to be compromised |
+| Data and ML lineage | This metric, feature or model is valid | Data sets it was built from | A data set is found to be corrupt |
+| AI agent memory | A conclusion of an agent | Documents, tool results, other conclusions | A document is wrong or was injected |
+| Access grants | This account may read this table | Grants, group membership | A grant is revoked |
+| Compliance evidence | This control is satisfied | Audits, tests, attestations | Evidence expires or is invalid |
+| Medical evidence | This recommendation is supported | Trials, meta-analyses | A trial is retracted |
+| Supplier certificates | This product is certified | Certificates of parts and suppliers | A certificate is revoked |
+| Credit and identity checks | This customer has this limit | Documents, bureau data, ratings | A document was forged |
+| Case law and policy | This rule applies | Precedents, statutes, internal policies | A precedent is overruled |
+| Right to erasure | This profile or segment exists | Personal data of users | A user withdraws consent |
+| Incident analysis | This service is down because of that one | Alerts, dependencies | An alert was false |
+
+The best fits have large removals, several bases per item and a need to explain: threat intelligence, data
+and ML lineage, and security advisories. Access grants are the weakest, because their graphs are usually
+small.
+
+## Prior art
+
+| Work | Relation |
+|---|---|
+| Truth maintenance systems (Doyle 1979, de Kleer 1986) | The model: items with several justifications |
+| Counting and DRed (Gupta, Mumick, Subrahmanian 1993) | Counting without loops, and voiding too much first with loops |
+| Backward/Forward (Motik et al., AAAI 2015), and counting for recursive rules (Motik et al., *Artificial Intelligence* 2019) | The closest relatives, for facts derived by rules. A detailed comparison has not been made |
+| Differential dataflow, DBSP | Incremental results for queries |
+| PolyGraph (arXiv 2610.17719) | Sets of sources per item, at most eight |
+
+None of the ingredients is claimed to be new. The contribution is the combination: bases recorded by users, versions,
+explanations, and machine-checked proofs of the algorithm.
+
+## Open questions
+
+- **Large removals block other writes** while they run. They may have to be split without showing half of the result.
+- **More than one server.** Uses that cross servers are not designed yet.
+- **Late bases in practice.** How frequent they are is a guess until there is real data.
+- **Aliases.** Two names for one item are connectivity in an undirected graph (`shared_is_connectivity`), as in Archipelago.
+  Not in the first version.
+- **The smallest set of sources whose removal makes an item void** is NP-hard to find. It will not be offered as an exact query.
+
+## Language: Rust
+
+- **The proofs can reach the code.** Aeneas translates a subset of safe Rust to Lean, and Microsoft uses it for SymCrypt. The
+  update algorithm could be verified against `Engine.lean`. No comparable route from C++ to Lean was found.
+- **It suits the design.** Flat arrays with numbers need no `unsafe` code. A server that reads untrusted input benefits most
+  from memory safety.
+- **Archipelago is in Rust.** Its log, snapshots, replication and protocol can be adapted.
+
+C++ would have advantages in the choice of libraries and in control over memory allocation. Neither matters much for this
+design. No difference in speed is expected.
+
+## Plan
+
+1. **Algorithm and proofs in Lean.** Done.
+2. **Core in Rust.** Done: it agrees with the Lean model on random updates. A trial with Aeneas, to verify the code itself, is open.
+3. **Comparison** with other databases. The condition was that removals are at least 10 times faster than in PostgreSQL and a graph
+   database. Met with PostgreSQL and FalkorDB, except for the smallest removals in one of three workloads (6 times faster than PostgreSQL). There, the
+   network takes most of the time. A test with a real workload of a user is open.
+4. **Next:** snapshots and compaction, large removals without a pause, history, and then replication.

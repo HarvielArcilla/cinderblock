@@ -1,0 +1,5 @@
+name = "cinderblock"
+defaultTargets = ["Cinderblock"]
+
+[[lean_lib]]
+name = "Cinderblock"
