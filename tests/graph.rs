@@ -171,6 +171,39 @@ fn removal_only_follows_what_is_lost() {
 }
 
 /// Whatever does not fit is refused as a whole.
+/// Lean: `no_wasted_work`, `order_lasts`. If items are only based on older ones from the start,
+/// nothing is voided that then comes back.
+#[test]
+fn without_late_bases_nothing_is_voided_in_vain() {
+    for seed in 1..=50 {
+        let (mut r, mut g, n) = (Random(seed), Graph::default(), 400);
+        g.begin(0);
+        for x in 0..n {
+            assert_eq!(g.add_item().unwrap(), x);
+            if x < 20 {
+                g.add_source(x).unwrap();
+            } else {
+                for _ in 0..1 + r.below(3) {
+                    let mut inputs: Vec<u32> =
+                        (0..1 + r.below(3)).map(|_| r.below(x as usize) as u32).collect();
+                    g.add_basis(x, &mut inputs).unwrap();
+                }
+            }
+        }
+        let mut lost = 0;
+        for _ in 0..200 {
+            let x = [r.below(n as usize) as u32];
+            lost += g.remove(&x).unwrap().len();
+            if r.below(2) == 0 {
+                g.restore(&x).unwrap();
+            }
+        }
+        assert!(lost > 100);
+        assert_eq!(g.brief, 0, "seed {seed}");
+        g.check();
+    }
+}
+
 #[test]
 fn a_full_graph_says_so() {
     let mut g = Graph::default();

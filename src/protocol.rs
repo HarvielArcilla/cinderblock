@@ -70,7 +70,7 @@ pub(crate) fn int(out: &mut Vec<u8>, n: impl TryInto<i128>) {
     out.extend(b"\r\n");
 }
 
-fn digits(out: &mut Vec<u8>, n: i128) {
+pub(crate) fn digits(out: &mut Vec<u8>, n: i128) {
     if n < 0 {
         out.push(b'-');
     }

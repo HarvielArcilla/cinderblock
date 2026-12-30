@@ -25,6 +25,7 @@ const EPOCH: u64 = 1_735_689_600_000;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Full;
 
+/// What every step of an update needs of an item. Four fit into a line of the cache.
 #[derive(Clone, Copy, Default)]
 struct Item {
     /// When it first became valid, or zero for never.
@@ -35,6 +36,11 @@ struct Item {
     source: bool,
     /// Taken away by a user. All its bases are ignored.
     removed: bool,
+}
+
+/// What is only needed of an item that becomes valid or void.
+#[derive(Clone, Copy, Default)]
+struct Links {
     /// Items and sets that it is based on.
     bases: List,
     /// Items based on it alone, and sets that contain it.
@@ -46,10 +52,10 @@ struct Item {
 
 #[derive(Clone, Copy, Default)]
 struct Set {
+    /// The latest place of its members.
     place: u64,
     /// How many of its members are not valid.
     missing: u32,
-    members: List,
     /// Items based on it.
     uses: List,
 }
@@ -73,7 +79,10 @@ pub(crate) struct Past {
 /// Items and what they are based on. Call [`begin`](Self::begin) before each update.
 pub struct Graph {
     items: Vec<Item>,
+    links: Vec<Links>,
     sets: Vec<Set>,
+    /// The members of each set.
+    members: Vec<List>,
     lists: Lists,
     /// Finds sets by their members.
     known: Table,
@@ -87,19 +96,23 @@ pub struct Graph {
     /// Whether the current update has made items void.
     sank: bool,
     /// What to put back after a dry run, last first.
-    undo: Option<Vec<Old>>,
+    undo: Vec<Old>,
     /// The most numbers that each kind of list can hold.
     limit: usize,
     valid: usize,
     /// How often a use of an item or set was followed. For measurements.
     pub steps: u64,
+    /// How many items were void only during an update. For measurements.
+    pub brief: u64,
 }
 
 impl Default for Graph {
     fn default() -> Self {
         Graph {
             items: Vec::new(),
+            links: Vec::new(),
             sets: Vec::new(),
+            members: Vec::new(),
             lists: Lists::default(),
             known: Table::new(),
             events: Events::default(),
@@ -107,12 +120,21 @@ impl Default for Graph {
             start: 1,
             long: Vec::new(),
             sank: false,
-            undo: None,
+            undo: Vec::new(),
             limit: u32::MAX as usize,
             valid: 0,
             steps: 0,
+            brief: 0,
         }
     }
+}
+
+/// Records that something happened to an item. Call this before the item changes.
+fn note(item: &Item, link: &mut Links, events: &mut Events, event: Event) {
+    if link.events.is_empty() && item.place != 0 {
+        events.push(&mut link.events, born(item));
+    }
+    events.push(&mut link.events, event);
 }
 
 /// The first event of an item for which none is stored.
@@ -168,7 +190,9 @@ impl Graph {
     /// Bytes in use for the graph, including spare room.
     pub fn bytes(&self) -> usize {
         self.items.capacity() * size_of::<Item>()
+            + self.links.capacity() * size_of::<Links>()
             + self.sets.capacity() * size_of::<Set>()
+            + self.members.capacity() * size_of::<List>()
             + self.lists.bytes()
             + self.known.bytes()
             + self.events.bytes()
@@ -228,35 +252,15 @@ impl Graph {
         Ok(())
     }
 
-    /// Records that something happened to an item. Call this before the item changes.
     fn note(&mut self, x: u32, event: Event) {
-        if self.undo.is_some() {
-            return;
-        }
-        let item = &mut self.items[x as usize];
-        if item.events.is_empty() && item.place != 0 {
-            let first = born(item);
-            self.events.push(&mut item.events, first);
-        }
-        self.events.push(&mut item.events, event);
-    }
-
-    fn keep_item(&mut self, x: u32) {
-        if let Some(undo) = &mut self.undo {
-            undo.push(Old::Item(x, self.items[x as usize]));
-        }
-    }
-
-    fn keep_set(&mut self, s: u32) {
-        if let Some(undo) = &mut self.undo {
-            undo.push(Old::Set(s, self.sets[s as usize]));
-        }
+        note(&self.items[x as usize], &mut self.links[x as usize], &mut self.events, event);
     }
 
     /// Adds an item that is not based on anything yet. It is void.
     pub fn add_item(&mut self) -> Result<u32, Full> {
         let x = u32::try_from(self.items.len()).ok().filter(|&x| x < SET).ok_or(Full)?;
         self.items.push(Item::default());
+        self.links.push(Links::default());
         Ok(x)
     }
 
@@ -280,9 +284,9 @@ impl Graph {
     pub fn add_basis(&mut self, x: u32, inputs: &mut Vec<u32>) -> Result<Vec<u32>, Full> {
         inputs.sort_unstable();
         inputs.dedup();
-        let grow = |x: u32| self.items[x as usize].uses.growth() + 2;
+        let grow = |x: u32| self.links[x as usize].uses.growth() + 2;
         let numbers = inputs.iter().map(|&i| grow(i)).sum::<usize>()
-            + self.items[x as usize].bases.growth()
+            + self.links[x as usize].bases.growth()
             + inputs.len();
         let basis = match inputs[..] {
             [one] => one,
@@ -298,15 +302,15 @@ impl Graph {
             },
         };
         self.has_room(numbers)?;
-        if self.lists.get(&self.items[x as usize].bases).contains(&basis) {
+        if self.lists.get(&self.links[x as usize].bases).contains(&basis) {
             return Ok(Vec::new());
         }
         let first = self.first(x, Kind::Basis);
-        self.lists.push(&mut self.items[x as usize].bases, basis);
+        self.lists.push(&mut self.links[x as usize].bases, basis);
         if basis & SET != 0 {
             self.lists.push(&mut self.sets[(basis ^ SET) as usize].uses, x);
         } else {
-            self.lists.push(&mut self.items[basis as usize].uses, x);
+            self.lists.push(&mut self.links[basis as usize].uses, x);
         }
         let item = self.items[x as usize];
         if item.valid && self.holds(basis).is_some_and(|place| place < item.place) {
@@ -320,7 +324,7 @@ impl Graph {
     fn first(&mut self, x: u32, kind: Kind) -> Option<Event> {
         let event = Event::new(self.tick(), kind);
         let item = &self.items[x as usize];
-        if item.events.is_empty() && item.place == 0 {
+        if self.links[x as usize].events.is_empty() && item.place == 0 {
             return Some(event);
         }
         self.note(x, event);
@@ -328,7 +332,7 @@ impl Graph {
     }
 
     fn rise_from(&mut self, x: u32, first: Option<Event>) -> Vec<u32> {
-        let up = self.rise(vec![x]);
+        let up = self.rise::<false>(vec![x]);
         if let Some(event) = first.filter(|_| !self.items[x as usize].valid) {
             self.note(x, event);
         }
@@ -336,23 +340,27 @@ impl Graph {
     }
 
     fn find_set(&self, members: &[u32]) -> Option<u32> {
-        self.known.get(hash(members), |s| self.lists.get(&self.sets[s as usize].members) == members)
+        self.known.get(hash(members), |s| self.lists.get(&self.members[s as usize]) == members)
     }
 
     fn new_set(&mut self, members: &[u32]) -> Result<u32, Full> {
         let s = u32::try_from(self.sets.len()).ok().filter(|&s| s < SET).ok_or(Full)?;
         let list = self.lists.exact(members);
-        let mut set = Set { members: list, ..Set::default() };
+        let mut set = Set { place: self.latest(members), ..Set::default() };
         for &m in members {
-            self.lists.push(&mut self.items[m as usize].uses, SET | s);
+            self.lists.push(&mut self.links[m as usize].uses, SET | s);
             set.missing += !self.items[m as usize].valid as u32;
         }
-        if set.missing == 0 {
-            set.place = self.tick();
-        }
         self.sets.push(set);
+        self.members.push(list);
         self.known.insert(hash(members), s);
         Ok(s)
+    }
+
+    /// The latest place of some items. That of a set is this, so that a basis is early exactly
+    /// if all its inputs are. Lean: `latest_is_enough`.
+    fn latest(&self, members: &[u32]) -> u64 {
+        members.iter().map(|&m| self.items[m as usize].place).max().unwrap_or(0)
     }
 
     fn tick(&mut self) -> u64 {
@@ -380,9 +388,8 @@ impl Graph {
     /// What [`remove`](Self::remove) would return. Everything is as before afterwards.
     pub fn dry_remove(&mut self, xs: &[u32]) -> Vec<u32> {
         let (clock, valid) = (self.clock, self.valid);
-        self.undo = Some(Vec::new());
-        let down = self.take_away(xs);
-        for old in self.undo.take().into_iter().flatten().rev() {
+        let down = self.take_away_or_try::<true>(xs);
+        for old in std::mem::take(&mut self.undo).into_iter().rev() {
             match old {
                 Old::Item(x, item) => self.items[x as usize] = item,
                 Old::Set(s, set) => self.sets[s as usize] = set,
@@ -394,14 +401,21 @@ impl Graph {
 
     /// [`remove`](Self::remove) as the second part of an update that had room.
     pub(crate) fn take_away(&mut self, xs: &[u32]) -> Vec<u32> {
+        self.take_away_or_try::<false>(xs)
+    }
+
+    fn take_away_or_try<const DRY: bool>(&mut self, xs: &[u32]) -> Vec<u32> {
         let mut queue = Vec::new();
         for &x in xs {
             if self.items[x as usize].removed {
                 continue;
             }
-            let event = Event::new(self.tick(), Kind::Removed);
-            self.note(x, event);
-            self.keep_item(x);
+            if DRY {
+                self.undo.push(Old::Item(x, self.items[x as usize]));
+            } else {
+                let event = Event::new(self.tick(), Kind::Removed);
+                self.note(x, event);
+            }
             let item = &mut self.items[x as usize];
             item.removed = true;
             if item.valid {
@@ -410,8 +424,10 @@ impl Graph {
             }
         }
         self.sank = true;
-        let mut down = self.sink(queue);
-        if !self.rise(down.clone()).is_empty() {
+        let mut down = self.sink::<DRY>(queue);
+        let up = self.rise::<DRY>(down.clone());
+        self.brief += up.len() as u64;
+        if !up.is_empty() {
             down.retain(|&x| !self.items[x as usize].valid);
         }
         down
@@ -434,41 +450,68 @@ impl Graph {
                 back.push(x);
             }
         }
-        self.rise(back)
+        self.rise::<false>(back)
     }
 
     /// Voids what has no early basis left, starting from items that may have none. Those
-    /// that turn out to have another basis are brought back by [`rise`](Self::rise).
-    fn sink(&mut self, mut queue: Vec<u32>) -> Vec<u32> {
+    /// that turn out to have another basis are brought back by [`rise`](Self::rise). With
+    /// `DRY`, what changes is kept in `undo`, and nothing is recorded.
+    fn sink<const DRY: bool>(&mut self, mut queue: Vec<u32>) -> Vec<u32> {
+        let Graph { items, links, sets, lists, events, undo, clock, valid, steps, .. } = self;
+        /// A basis of `y`, with this place, no longer holds. Lean: `count_is_kept`.
+        #[inline(always)]
+        fn lose<const DRY: bool>(
+            items: &mut [Item],
+            undo: &mut Vec<Old>,
+            queue: &mut Vec<u32>,
+            y: u32,
+            place: u64,
+        ) {
+            let item = &mut items[y as usize];
+            if item.valid && place < item.place && item.early > 0 {
+                if DRY {
+                    undo.push(Old::Item(y, *item));
+                }
+                item.early -= 1;
+                if item.early == 0 {
+                    queue.push(y);
+                }
+            }
+        }
         let mut down = Vec::new();
         while let Some(x) = queue.pop() {
-            let item = &self.items[x as usize];
+            let item = &mut items[x as usize];
             if !item.valid || item.early != 0 {
                 continue;
             }
-            let event = Event::new(self.tick(), Kind::Fell);
-            self.note(x, event);
-            self.keep_item(x);
-            let item = &mut self.items[x as usize];
+            let link = &mut links[x as usize];
+            if DRY {
+                undo.push(Old::Item(x, *item));
+            } else {
+                note(item, link, events, Event::new(*clock, Kind::Fell));
+                *clock += 1;
+            }
             item.valid = false;
-            self.valid -= 1;
+            *valid -= 1;
             down.push(x);
-            let (place, uses) = (item.place, item.uses);
-            self.steps += uses.len() as u64;
-            for i in 0..uses.len() {
-                let u = self.lists.at(uses, i);
+            let place = item.place;
+            let uses = lists.get(&link.uses);
+            *steps += uses.len() as u64;
+            for &u in uses {
                 if u & SET == 0 {
-                    self.lose(u, place, &mut queue);
+                    lose::<DRY>(items, undo, &mut queue, u, place);
                     continue;
                 }
-                self.keep_set(u ^ SET);
-                let set = &mut self.sets[(u ^ SET) as usize];
+                let set = &mut sets[(u ^ SET) as usize];
+                if DRY {
+                    undo.push(Old::Set(u ^ SET, *set));
+                }
                 set.missing += 1;
                 if set.missing == 1 {
-                    let (place, uses) = (set.place, set.uses);
-                    self.steps += uses.len() as u64;
-                    for i in 0..uses.len() {
-                        self.lose(self.lists.at(uses, i), place, &mut queue);
+                    let uses = lists.get(&set.uses);
+                    *steps += uses.len() as u64;
+                    for &y in uses {
+                        lose::<DRY>(items, undo, &mut queue, y, set.place);
                     }
                 }
             }
@@ -476,75 +519,73 @@ impl Graph {
         down
     }
 
-    /// A basis of `y`, with this place, no longer holds. Lean: `count_is_kept`.
-    fn lose(&mut self, y: u32, place: u64, queue: &mut Vec<u32>) {
-        let item = &self.items[y as usize];
-        if item.valid && place < item.place && item.early > 0 {
-            self.keep_item(y);
-            let item = &mut self.items[y as usize];
-            item.early -= 1;
-            if item.early == 0 {
-                queue.push(y);
-            }
-        }
-    }
-
-    /// Makes valid what has a basis that holds, starting from items that may have one.
-    fn rise(&mut self, mut queue: Vec<u32>) -> Vec<u32> {
+    /// Makes valid what has a basis that holds, starting from items that may have one. First
+    /// come, first served: so places are close to the least number of steps from sources, and
+    /// fewer bases are late than in other orders.
+    fn rise<const DRY: bool>(&mut self, mut queue: Vec<u32>) -> Vec<u32> {
         let mut up = Vec::new();
-        while let Some(x) = queue.pop() {
+        let mut next = 0;
+        while next < queue.len() {
+            let x = queue[next];
+            next += 1;
             let item = self.items[x as usize];
             if item.valid || item.removed {
                 continue;
             }
-            // Its old place if it has an early basis there, otherwise a new one.
-            let (mut any, mut early) = (item.source, item.source as u32);
-            for &b in self.lists.get(&item.bases) {
+            let bases = self.lists.get(&self.links[x as usize].bases);
+            self.steps += bases.len() as u64;
+            let (mut holding, mut early) = (item.source as u32, item.source as u32);
+            for &b in bases {
                 if let Some(place) = self.holds(b) {
-                    any = true;
+                    holding += 1;
                     early += (place < item.place) as u32;
                 }
             }
-            self.steps += item.bases.len() as u64;
-            if !any {
+            if holding == 0 {
                 continue;
             }
-            let place = if item.place != 0 && early != 0 { item.place } else { self.tick() };
-            if place != item.place {
-                let holding =
-                    self.lists.get(&item.bases).iter().filter(|&&b| self.holds(b).is_some());
-                early = item.source as u32 + holding.count() as u32;
+            // Its old place if it has an early basis there, otherwise a new one.
+            let new = item.place == 0 || early == 0;
+            let place = if new { self.tick() } else { item.place };
+            if DRY {
+                self.undo.push(Old::Item(x, item));
+            } else {
+                self.note_rise(x, place);
             }
-            self.note_rise(x, place);
-            self.keep_item(x);
-            let item = &mut self.items[x as usize];
-            (item.valid, item.place, item.early) = (true, place, early);
+            let early = if new { holding } else { early };
+            self.items[x as usize] = Item { valid: true, place, early, ..item };
             up.push(x);
             self.valid += 1;
-            let uses = item.uses;
-            self.steps += uses.len() as u64;
-            for i in 0..uses.len() {
-                let u = self.lists.at(uses, i);
+            let Graph { items, links, sets, lists, undo, steps, .. } = self;
+            // A basis of `y`, with this place, holds again.
+            let mut gain = |undo: &mut Vec<Old>, y: u32, place: u64| {
+                let item = &mut items[y as usize];
+                if !item.valid {
+                    queue.push(y);
+                } else if place < item.place {
+                    if DRY {
+                        undo.push(Old::Item(y, *item));
+                    }
+                    item.early += 1;
+                }
+            };
+            let uses = lists.get(&links[x as usize].uses);
+            *steps += uses.len() as u64;
+            for &u in uses {
                 if u & SET == 0 {
-                    self.gain(u, place, &mut queue);
+                    gain(undo, u, place);
                     continue;
                 }
-                self.keep_set(u ^ SET);
-                let set = &mut self.sets[(u ^ SET) as usize];
+                let set = &mut sets[(u ^ SET) as usize];
+                if DRY {
+                    undo.push(Old::Set(u ^ SET, *set));
+                }
                 set.missing -= 1;
+                set.place = set.place.max(place); // Places never go back.
                 if set.missing == 0 {
-                    let set = *set;
-                    let members = self.lists.get(&set.members);
-                    let last = members.iter().map(|&m| self.items[m as usize].place).max();
-                    let mut place = set.place;
-                    if last >= Some(place) {
-                        place = self.tick();
-                        self.sets[(u ^ SET) as usize].place = place;
-                    }
-                    self.steps += (set.uses.len() + set.members.len()) as u64;
-                    for i in 0..set.uses.len() {
-                        self.gain(self.lists.at(set.uses, i), place, &mut queue);
-                    }
+                    let uses = lists.get(&set.uses);
+                    *steps += uses.len() as u64;
+                    uses.iter().for_each(|&y| gain(undo, y, set.place));
                 }
             }
         }
@@ -553,43 +594,33 @@ impl Graph {
 
     /// Lean: `places_change_only_on_rise`.
     fn note_rise(&mut self, x: u32, place: u64) {
-        let item = &mut self.items[x as usize];
-        if self.undo.is_some() || item.events.is_empty() && item.place == 0 {
+        let (item, link) = (&self.items[x as usize], &mut self.links[x as usize]);
+        if link.events.is_empty() && item.place == 0 {
             return;
         }
         let new = place != item.place;
         let brief = |e: Event| e.kind() == Kind::Fell && e.time() >= self.start;
-        if self.sank && self.events.last(item.events).is_some_and(brief) {
+        if self.sank && self.events.last(link.events).is_some_and(brief) {
             // It was only void during this update, which nobody has seen.
             if new {
-                self.events.replace(item.events, Event::new(place, Kind::Moved));
+                self.events.replace(link.events, Event::new(place, Kind::Moved));
             } else {
-                self.events.pop(&mut item.events);
+                self.events.pop(&mut link.events);
             }
-        } else if new {
-            self.note(x, Event::new(place, Kind::Rose));
-        } else {
-            let event = Event::new(self.tick(), Kind::Returned);
-            self.note(x, event);
+            return;
         }
-    }
-
-    /// A basis of `y`, with this place, holds again.
-    fn gain(&mut self, y: u32, place: u64, queue: &mut Vec<u32>) {
-        let item = &self.items[y as usize];
-        if !item.valid {
-            queue.push(y);
-        } else if place < item.place {
-            self.keep_item(y);
-            self.items[y as usize].early += 1;
-        }
+        let event = match new {
+            true => Event::new(place, Kind::Rose),
+            false => Event::new(self.tick(), Kind::Returned),
+        };
+        self.note(x, event);
     }
 
     /// The bases of an item, each as its inputs.
     pub fn bases(&self, x: u32) -> impl Iterator<Item = &[u32]> + '_ {
-        self.lists.get(&self.items[x as usize].bases).iter().map(|b| {
+        self.lists.get(&self.links[x as usize].bases).iter().map(|b| {
             if b & SET != 0 {
-                self.lists.get(&self.sets[(b ^ SET) as usize].members)
+                self.lists.get(&self.members[(b ^ SET) as usize])
             } else {
                 std::slice::from_ref(b)
             }
@@ -599,7 +630,7 @@ impl Graph {
     /// The items that have a basis with `x` in it. One can come up more than once.
     pub fn users(&self, x: u32) -> impl Iterator<Item = u32> + '_ {
         self.lists
-            .get(&self.items[x as usize].uses)
+            .get(&self.links[x as usize].uses)
             .iter()
             .flat_map(|u| {
                 if u & SET != 0 {
@@ -620,9 +651,9 @@ impl Graph {
 
     /// The events until a time, the last one first.
     fn until(&self, x: u32, t: u64) -> impl Iterator<Item = Event> + '_ {
-        let item = &self.items[x as usize];
-        let none = item.events.is_empty() && item.place != 0 && item.place <= t;
-        self.events.until(item.events, t).chain(none.then(|| born(item)))
+        let (item, events) = (&self.items[x as usize], self.links[x as usize].events);
+        let none = events.is_empty() && item.place != 0 && item.place <= t;
+        self.events.until(events, t).chain(none.then(|| born(item)))
     }
 
     /// The last thing until a time that tells whether the item is valid.
@@ -647,13 +678,13 @@ impl Graph {
     /// When something last happened to the item.
     pub(crate) fn last_change(&self, x: u32) -> u64 {
         let item = &self.items[x as usize];
-        self.events.last(item.events).map_or(item.place, |e| e.time())
+        self.events.last(self.links[x as usize].events).map_or(item.place, |e| e.time())
     }
 
     /// When the item was first more than expected.
     pub(crate) fn created(&self, x: u32) -> Option<u64> {
         let item = &self.items[x as usize];
-        match self.events.first(item.events) {
+        match self.events.first(self.links[x as usize].events) {
             Some(e) => Some(e.time()),
             None => (item.place != 0).then_some(item.place),
         }
@@ -674,7 +705,7 @@ impl Graph {
     /// Whether the item was a source at a time, and how many bases it had.
     fn support(&self, x: u32, t: u64) -> (bool, usize) {
         let item = &self.items[x as usize];
-        let bases = item.bases.len();
+        let bases = self.links[x as usize].bases.len();
         if t == u64::MAX {
             return (item.source, bases);
         }
@@ -726,13 +757,12 @@ impl Graph {
 
     /// The bases of an item as they are stored: items, and sets marked with [`SET`].
     pub(crate) fn stored_bases(&self, x: u32) -> &[u32] {
-        self.lists.get(&self.items[x as usize].bases)
+        self.lists.get(&self.links[x as usize].bases)
     }
 
     /// Place and members of a set.
     pub(crate) fn set(&self, s: u32) -> (u64, &[u32]) {
-        let set = &self.sets[s as usize];
-        (set.place, self.lists.get(&set.members))
+        (self.sets[s as usize].place, self.lists.get(&self.members[s as usize]))
     }
 
     /// What a snapshot has to hold of an item, apart from its bases: flags, place and events.
@@ -743,7 +773,8 @@ impl Graph {
         let flags = item.valid as u8 | (item.source as u8) << 1 | (item.removed as u8) << 2;
         let mut bases = keeps.iter();
         let mut kept: Vec<Event> = Vec::new();
-        let all = if item.events.is_empty() { Vec::new() } else { self.events(x) };
+        let all =
+            if self.links[x as usize].events.is_empty() { Vec::new() } else { self.events(x) };
         for (i, &e) in all.iter().enumerate() {
             if !e.is_basis() || *bases.next().unwrap() {
                 kept.push(e);
@@ -781,14 +812,16 @@ impl Graph {
     /// Adds an item from a snapshot. After all of them come sets, bases, and
     /// [`finish`](Self::finish).
     pub(crate) fn load_item(&mut self, flags: u8, place: u64, events: &[Event]) {
-        let mut item = Item {
+        let item = Item {
             place,
             valid: flags & 1 != 0,
             source: flags & 2 != 0,
             removed: flags & 4 != 0,
             ..Item::default()
         };
-        events.iter().for_each(|&e| self.events.push(&mut item.events, e));
+        let mut link = Links::default();
+        events.iter().for_each(|&e| self.events.push(&mut link.events, e));
+        self.links.push(link);
         self.valid += item.valid as usize;
         self.items.push(item);
     }
@@ -797,19 +830,20 @@ impl Graph {
         let s = self.sets.len() as u32;
         let list = self.lists.exact(members);
         for &m in members {
-            self.lists.push(&mut self.items[m as usize].uses, SET | s);
+            self.lists.push(&mut self.links[m as usize].uses, SET | s);
         }
-        self.sets.push(Set { place, members: list, ..Set::default() });
+        self.sets.push(Set { place, ..Set::default() });
+        self.members.push(list);
         self.known.insert(hash(members), s);
     }
 
     pub(crate) fn load_bases(&mut self, x: u32, bases: &[u32]) {
         for &b in bases {
-            self.lists.push(&mut self.items[x as usize].bases, b);
+            self.lists.push(&mut self.links[x as usize].bases, b);
             let uses = if b & SET != 0 {
                 &mut self.sets[(b ^ SET) as usize].uses
             } else {
-                &mut self.items[b as usize].uses
+                &mut self.links[b as usize].uses
             };
             self.lists.push(uses, x);
         }
@@ -827,14 +861,14 @@ impl Graph {
     /// Counts what a snapshot leaves out.
     pub(crate) fn finish(&mut self) {
         for s in 0..self.sets.len() {
-            let members = self.lists.get(&self.sets[s].members);
+            let members = self.lists.get(&self.members[s]);
             self.sets[s].missing =
                 members.iter().filter(|&&m| !self.items[m as usize].valid).count() as u32;
         }
         for x in 0..self.items.len() {
             let item = self.items[x];
             let early = |&&b: &&u32| self.holds(b).is_some_and(|p| p < item.place);
-            let n = self.lists.get(&item.bases).iter().filter(early).count() as u32;
+            let n = self.lists.get(&self.links[x].bases).iter().filter(early).count() as u32;
             self.items[x].early = if item.valid { n + item.source as u32 } else { 0 };
         }
     }
@@ -856,17 +890,19 @@ impl Graph {
     /// Panics unless every stored number is what it should be. Slow.
     pub fn check(&self) {
         for (s, set) in self.sets.iter().enumerate() {
-            let members = self.lists.get(&set.members);
+            let members = self.lists.get(&self.members[s]);
             let missing = members.iter().filter(|&&m| !self.is_valid(m)).count();
             assert_eq!(set.missing as usize, missing, "missing members of set {s}");
-            if missing == 0 {
-                assert!(members.iter().all(|&m| self.items[m as usize].place < set.place));
-            }
+            assert_eq!(set.place, self.latest(members), "place of set {s}");
         }
         assert_eq!(self.valid, self.items.iter().filter(|i| i.valid).count());
         for (x, item) in self.items.iter().enumerate() {
-            let holding: Vec<u64> =
-                self.lists.get(&item.bases).iter().filter_map(|&b| self.holds(b)).collect();
+            let holding: Vec<u64> = self
+                .lists
+                .get(&self.links[x].bases)
+                .iter()
+                .filter_map(|&b| self.holds(b))
+                .collect();
             assert_eq!(
                 item.valid,
                 !item.removed && (item.source || !holding.is_empty()),

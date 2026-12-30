@@ -4,6 +4,7 @@ use crate::events::{Event, Kind};
 use crate::graph::{Full, Graph, SET};
 use crate::lists::{List, Lists};
 use crate::log::Log;
+use crate::protocol::{array, digits};
 use crate::table::Table;
 use crate::time;
 use std::collections::{HashSet, VecDeque};
@@ -355,12 +356,30 @@ impl Db {
     }
 
     /// The key and version of an item, as in `key@2`.
-    fn text(&self, x: u32) -> String {
+    pub(crate) fn text(&self, x: u32) -> String {
         let v = &self.versions[x as usize];
         if self.keys[v.key as usize].erased {
             return format!("(erased)@{}", v.number);
         }
         format!("{}@{}", String::from_utf8_lossy(self.name(v.key)), v.number)
+    }
+
+    /// Writes the texts of items as an array of the protocol, without a detour.
+    pub(crate) fn reply(&self, out: &mut Vec<u8>, xs: &[u32]) {
+        array(out, xs.len());
+        for &x in xs {
+            let v = &self.versions[x as usize];
+            let key = &self.keys[v.key as usize];
+            let name = if key.erased { b"(erased)" } else { self.name(v.key) };
+            let len = name.len() + 2 + v.number.checked_ilog10().unwrap_or(0) as usize;
+            out.push(b'$');
+            digits(out, len as i128);
+            out.extend(b"\r\n");
+            out.extend(name);
+            out.push(b'@');
+            digits(out, v.number as i128);
+            out.extend(b"\r\n");
+        }
     }
 
     fn texts(&self, xs: &[u32]) -> Vec<String> {
@@ -376,6 +395,17 @@ impl Db {
         value: Option<&[u8]>,
         inputs: &[&str],
     ) -> Result<Added, Error> {
+        let (x, void, valid) = self.add_item(key, value, inputs)?;
+        Ok(Added { item: self.text(x), void: self.texts(&void), valid: self.texts(&valid) })
+    }
+
+    /// [`add`](Self::add), with items as numbers.
+    pub(crate) fn add_item(
+        &mut self,
+        key: &str,
+        value: Option<&[u8]>,
+        inputs: &[&str],
+    ) -> Result<(u32, Vec<u32>, Vec<u32>), Error> {
         check_key(key)?;
         if value.is_some_and(|v| v.len() > 1 << 20) {
             return Err(Error::TooLong);
@@ -411,7 +441,7 @@ impl Db {
         self.graph.begin(now);
         let (x, void, valid) = self.apply_add(key.as_bytes(), content, value, inputs, value_at)?;
         self.log.append(&entry.bytes(value).0);
-        Ok(Added { item: self.text(x), void: self.texts(&void), valid: self.texts(&valid) })
+        Ok((x, void, valid))
     }
 
     fn apply_add(
@@ -512,7 +542,7 @@ impl Db {
         Ok(self.remove_items(items, dry)?.len())
     }
 
-    fn remove_items(&mut self, items: &[&str], dry: bool) -> Result<Vec<u32>, Error> {
+    pub(crate) fn remove_items(&mut self, items: &[&str], dry: bool) -> Result<Vec<u32>, Error> {
         let mut xs = self.find_all(items)?;
         // There is nothing to remove of an item that is only expected.
         xs.retain(|&x| !self.graph.is_removed(x) && self.versions[x as usize].number > 0);
@@ -530,6 +560,11 @@ impl Db {
 
     /// Takes back the removal of items. Returns everything that became valid.
     pub fn restore(&mut self, items: &[&str]) -> Result<Vec<String>, Error> {
+        let valid = self.restore_items(items)?;
+        Ok(self.texts(&valid))
+    }
+
+    pub(crate) fn restore_items(&mut self, items: &[&str]) -> Result<Vec<u32>, Error> {
         let mut xs = self.find_all(items)?;
         if let Some(&x) = xs.iter().find(|&&x| !self.is_current(x)) {
             return Err(Error::Replaced(self.text(x)));
@@ -542,7 +577,7 @@ impl Db {
         self.graph.begin(now);
         let valid = self.graph.restore(&xs)?;
         self.save_items(entry::RESTORE, now, &xs);
-        Ok(self.texts(&valid))
+        Ok(valid)
     }
 
     /// Removes all versions of an item for good. Key and content can no longer be read, and

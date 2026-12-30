@@ -266,11 +266,11 @@ fn try_change(
                 return Err(None);
             }
         }
-        let added = db.add(key, value, &inputs).map_err(Some)?;
+        let (item, void, valid) = db.add_item(key, value, &inputs).map_err(Some)?;
         array(out, 3);
-        text(out, &added.item);
-        texts(out, &added.void);
-        texts(out, &added.valid);
+        text(out, &db.text(item));
+        db.reply(out, &void);
+        db.reply(out, &valid);
         return Ok(());
     }
     let words = words(input, command).ok_or(None)?;
@@ -284,7 +284,8 @@ fn try_change(
         if items.is_empty() {
             return Err(None);
         }
-        texts(out, &db.restore(items).map_err(Some)?);
+        let valid = db.restore_items(items).map_err(Some)?;
+        db.reply(out, &valid);
         return Ok(());
     }
     if name == b"EXPECT" {
@@ -315,7 +316,8 @@ fn try_change(
     if count {
         int(out, db.remove_count(items, dry).map_err(Some)? as u64);
     } else {
-        texts(out, &db.remove(items, dry).map_err(Some)?);
+        let void = db.remove_items(items, dry).map_err(Some)?;
+        db.reply(out, &void);
     }
     Ok(())
 }

@@ -156,6 +156,10 @@ fn server_speaks_the_protocol() {
          *3\r\n$3\r\nc@1\r\n*0\r\n*1\r\n$3\r\nc@1\r\n:3\r\n:1\r\n:3\r\n:0\r\n$-1\r\n$1\r\nx\r\n\
          -ERR wrong arguments\r\n-ERR wrong arguments\r\n-ERR wrong arguments\r\n+PONG\r\n"
     );
+    let versions: String = (0..12).map(|i| format!("ADD v VALUE {i}\r\n")).collect();
+    let got =
+        ask(&mut s, &format!("{versions}ADD w BASED ON v\r\nREMOVE v\r\nPING\r\n"), "PONG\r\n");
+    assert!(got.ends_with("*2\r\n$4\r\nv@12\r\n$3\r\nw@1\r\n+PONG\r\n"), "{got}");
     drop(server);
     std::fs::remove_dir_all(d).unwrap();
 }

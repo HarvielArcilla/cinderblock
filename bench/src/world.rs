@@ -152,6 +152,63 @@ pub fn lineage() -> World {
     World { name: "Data and ML lineage", items: order.len(), bases, ops }
 }
 
+/// What can be reached from some roots by following references, as in a web of pages or
+/// objects in memory. Full of loops: most items can reach most others.
+pub fn references() -> World {
+    let mut r = Random(4);
+    let n = 200_000;
+    let mut bases: Vec<(u32, Vec<u32>)> = (0..1_000).map(|x| (x, vec![])).collect();
+    for x in 0..n {
+        for _ in 0..3 {
+            // Half of the references stay close.
+            let y = if r.unit() < 0.5 { (x + n - 50 + r.below(100)) % n } else { r.below(n) };
+            if x != y {
+                bases.push((y as u32, vec![x as u32]));
+            }
+        }
+    }
+    let mut ops = Vec::new();
+    for i in 0..2_000 {
+        let k = if i % 10 == 0 { 1_000 } else { 1 };
+        let xs: Vec<u32> = (0..k).map(|_| r.below(n) as u32).collect();
+        ops.push(Op::Remove(xs.clone()));
+        ops.push(Op::Restore(xs));
+    }
+    World { name: "References (full of loops)", items: n, bases, ops }
+}
+
+/// Claims that confirm each other, in no order of time: the worst for an algorithm that
+/// relies on what was there first.
+pub fn confirmations() -> World {
+    let mut r = Random(5);
+    let n = 200_000;
+    let mut bases: Vec<(u32, Vec<u32>)> = Vec::new();
+    for x in 0..n {
+        if r.unit() < 0.2 {
+            bases.push((x as u32, vec![]));
+        }
+    }
+    for _ in 0..2 * n {
+        let x = r.below(n);
+        let mut v: Vec<u32> = (0..1 + r.below(3)).map(|_| r.below(n) as u32).collect();
+        v.retain(|&y| y != x as u32);
+        v.sort();
+        v.dedup();
+        if !v.is_empty() {
+            bases.push((x as u32, v));
+        }
+    }
+    let sources: Vec<u32> = bases.iter().filter(|b| b.1.is_empty()).map(|b| b.0).collect();
+    let mut ops = Vec::new();
+    for i in 0..2_000 {
+        let k = if i % 10 == 0 { 400 } else { 1 };
+        let xs: Vec<u32> = (0..k).map(|_| sources[r.below(sources.len())]).collect();
+        ops.push(Op::Remove(xs.clone()));
+        ops.push(Op::Restore(xs));
+    }
+    World { name: "Confirmations (in no order)", items: n, bases, ops }
+}
+
 pub fn read_graph(path: &str, mut each: impl FnMut(u32, Vec<u32>)) -> usize {
     use std::io::BufRead;
     let mut lines = std::io::BufReader::new(std::fs::File::open(path).unwrap()).lines();

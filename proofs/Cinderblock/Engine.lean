@@ -90,12 +90,13 @@ theorem waiting_shorter {G : List (Basis α)} {s : State α} {x : α}
   simp at this
 
 /-- Makes everything valid that has an intact basis, starting from the items in a list.
-Returns what became valid as well. -/
+Returns what became valid as well. The order is first come, first served, which keeps places
+close to the number of steps from sources. The proofs do not depend on it. -/
 def rise (G : List (Basis α)) : List α → State α → State α × List α
   | [], s => (s, [])
   | x :: q, s =>
     if h : x ∉ s.up ∧ ∃ b, b ∈ G ∧ b.item = x ∧ s.intact b = true then
-      let r := rise G (users G x ++ q) (s.raise G x)
+      let r := rise G (q ++ users G x) (s.raise G x)
       (r.1, x :: r.2)
     else rise G q s
 termination_by q s => ((waiting G s).length, q.length)
@@ -246,14 +247,14 @@ theorem rise_spec (G : List (Basis α)) (q : List α) (s : State α)
         split <;> omega)
       (fun b hb i => by
         by_cases use : x ∈ b.inputs
-        · exact .inr (List.mem_append_left _ (mem_users.2 ⟨b, hb, use, rfl⟩))
+        · exact .inr (List.mem_append_right _ (mem_users.2 ⟨b, hb, use, rfl⟩))
         · have : s.intact b = true := intact_iff.2 fun p hp =>
             ((mem p).1 (intact_iff.1 i p hp)).resolve_left fun e => use (e ▸ hp)
           rcases todo b hb this with hu | hq
           · exact .inl ((mem _).2 (.inr hu))
           · rcases List.mem_cons.1 hq with e | hq
             · exact .inl ((mem _).2 (.inl e))
-            · exact .inr (List.mem_append_right _ hq))
+            · exact .inr (List.mem_append_left _ hq))
     refine ⟨g, fun y => ?_, fun y hy => ?_, ?_⟩
     · rw [u y, mem, List.mem_cons]
       constructor
@@ -347,7 +348,7 @@ def riseSteps (G : List (Basis α)) : List α → State α → Nat
   | [], _ => 0
   | x :: q, s =>
     if h : x ∉ s.up ∧ ∃ b, b ∈ G ∧ b.item = x ∧ s.intact b = true then
-      1 + riseSteps G (users G x ++ q) (s.raise G x)
+      1 + riseSteps G (q ++ users G x) (s.raise G x)
     else 1 + riseSteps G q s
 termination_by q s => ((waiting G s).length, q.length)
 decreasing_by
@@ -553,5 +554,15 @@ theorem sharing_changes_nothing (G : Graph α) (x : α) :
       refine Valid.derived _ (SharedSets.set b hb) fun p hp => ?_
       obtain ⟨i, hi, rfl⟩ := List.mem_map.1 hp
       exact ih i hi
+
+/-- For a set, the engine stores the latest place of its members. That is enough to tell
+whether a basis is early. -/
+theorem latest_is_enough {β : Type} (place : β → Nat) (n : Nat) : ∀ (members : List β) (first : Nat),
+    members.foldl (fun m x => max m (place x)) first < n ↔
+      first < n ∧ ∀ x, x ∈ members → place x < n
+  | [], first => by simp
+  | x :: l, first => by
+    rw [List.foldl_cons, latest_is_enough place n l, Nat.max_lt]
+    simp [and_assoc]
 
 end Cinderblock

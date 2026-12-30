@@ -53,4 +53,7 @@ for w in ${WORKLOADS:-memory lineage crates}; do
   "$bench" "$w" "${DATA:-}"
   stop
 done
-[ -z "${DATA:-}" ] || "$bench" registry "$DATA"
+if [ -n "${DATA:-}" ]; then
+  "$bench" algorithms "$DATA"
+  "$bench" registry "$DATA"
+fi

@@ -1,7 +1,7 @@
 # Cinderblock
 
 > [!WARNING]
-> **Work in progress.** Version 0.2.0 has no authentication, encryption or replication, and no
+> **Work in progress.** Version 0.3.0 has no authentication, encryption or replication, and no
 > known deployments. File formats and commands will change.
 
 Cinderblock is a database that keeps track of what each item is based on. When something is removed or replaced,
@@ -96,7 +96,7 @@ audit@1 is a source
 
 ## Correctness
 
-- The algorithm is proved in Lean ([`proofs/`](proofs/Cinderblock/Engine.lean), 67 theorems): after any update, with any loops,
+- The algorithm is proved in Lean ([`proofs/`](proofs/Cinderblock/Engine.lean), 68 theorems): after any update, with any loops,
   exactly the right items are valid. The proofs concern the algorithm. The Rust code is tested against it, not verified.
 - The Rust engine agrees with the proved program on 12,000 states ([`tests/lean.trace`](tests/lean.trace)), and with the definition on
   random graphs. After each of these updates, all stored counts are checked.
@@ -107,38 +107,63 @@ audit@1 is a source
 
 ## Performance
 
-Mean time to remove something and to get the list of all that became void, over the network, first of two runs. In the second run, the times of
-Cinderblock differed by at most 8%. All times, including percentiles, are in [`bench/RESULTS.md`](bench/RESULTS.md).
+Mean time to remove something and to get the list of all that became void, over the network, first of two runs. In the second run, the machine
+was slower: Cinderblock took up to 51% longer, and the others up to 35%. All times, including percentiles, are in
+[`bench/RESULTS.md`](bench/RESULTS.md).
 
 | Workload | Items that become void | Cinderblock | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|---|
-| AI agent memory (simulated) | fewer than 10 | **0.07 ms** | 0.46 ms | 20 ms | 2.9 ms |
-|  | 10 to 999 | **0.36 ms** | 4.8 ms | 68 ms | 17 ms |
-| Data and ML lineage (simulated) | fewer than 10 | **0.09 ms** | 0.27 ms | 7.0 ms | 0.65 ms |
-|  | 10 to 999 | **0.29 ms** | 4.9 ms | 18 ms | 8.2 ms |
-|  | 1,000 or more | **2.9 ms** | 82 ms | 135 ms | 118 ms |
-| Rust packages (real data) | fewer than 10 | **0.07 ms** | 0.14 ms | 3.3 ms | 0.70 ms |
-|  | 10 to 999 | **0.17 ms** | 4.9 ms | 15 ms | 7.9 ms |
-|  | 1,000 or more | **6.4 ms** | 308 ms | 385 ms | 419 ms |
+| AI agent memory (simulated) | fewer than 10 | **0.06 ms** | 0.43 ms | 20 ms | 3.0 ms |
+|  | 10 to 999 | **0.09 ms** | 4.3 ms | 69 ms | 16 ms |
+| Data and ML lineage (simulated) | fewer than 10 | **0.09 ms** | 0.26 ms | 6.6 ms | 0.70 ms |
+|  | 10 to 999 | **0.21 ms** | 4.8 ms | 17 ms | 8.0 ms |
+|  | 1,000 or more | **1.9 ms** | 88 ms | 119 ms | 112 ms |
+| Rust packages (real data) | fewer than 10 | **0.05 ms** | 0.14 ms | 3.1 ms | 0.67 ms |
+|  | 10 to 999 | **0.11 ms** | 5.3 ms | 14 ms | 7.4 ms |
+|  | 1,000 or more | **3.7 ms** | 300 ms | 329 ms | 337 ms |
 
 | Agent memory, one client | Cinderblock | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|
-| Is it valid? | 0.048 ms | 0.049 ms | 0.17 ms | 0.10 ms |
-| Add an item | **0.057 ms** | 0.12 ms | 6.2 ms | 0.50 ms |
-| Memory | **84 MB** | 224 MB | 198 MB | not measured |
+| Is it valid? | 0.047 ms | 0.050 ms | 0.18 ms | 0.10 ms |
+| Add an item | **0.056 ms** | 0.11 ms | 6.2 ms | 0.58 ms |
+| Memory | **77 MB** | 226 MB | 217 MB | not measured |
 
-Cinderblock records history in these measurements, and the others do not. Compared with version 0.1, which had none, this makes removals up to 15%
-slower over the network.
+Cinderblock records history in these measurements, and the others do not.
+
+**Published algorithms.** The databases above are general, and have no function for this problem. A harder comparison is with algorithms that were
+made for it, written for this benchmark in Rust on plain arrays. Mean time per removal in process, first run. Three rows are left out here, and all
+are in [`bench/RESULTS.md`](bench/RESULTS.md). Runs that would have taken longer than 30 s were stopped.
+
+| Workload | Items that become void | Cinderblock | Delete/Rederive (1993) | Backward/Forward (2015) | Rounds (after 1996, 2019) |
+|---|---|---|---|---|---|
+| AI agent memory | fewer than 10 | **1.1 us** | 8.0 ms | 523 us | 7.3 us |
+|  | 10 to 999 | **12 us** | 21 ms | 3.6 ms | 104 us |
+| Data and ML lineage | 10 to 999 | **38 us** | 44 us | 872 us | 130 us |
+|  | 1,000 or more | **669 us** | 903 us | 12 ms | 2.4 ms |
+| Rust packages | fewer than 10 | **0.55 us** | 42 us | 28 us | 1.7 us |
+|  | 1,000 or more | **1.0 ms** | 1.2 ms | 4.7 ms | 4.0 ms |
+| References, full of loops | fewer than 10 | **1.0 us** | 65 ms | 5.1 ms | 5.6 us |
+|  | 1,000 or more | **0.66 ms** | 70 ms | 25 ms | 6.6 ms |
+| Confirmations, in no order | fewer than 10 | **6.4 us** | 56 ms | 54 ms | 17 us |
+|  | 1,000 or more | **3.1 ms** | 60 ms | 76 ms | 11 ms |
+
+- **Where it is not ahead:** Delete/Rederive is about as fast on lineage, where it won the second run by up to 1.6x, and on large removals of packages.
+  It restores items up to 1.7x faster than Cinderblock.
+- Cinderblock records history here, and the others do not.
+- The last two workloads were made to be bad for Cinderblock: many items get another basis on something newer. It then voids more items for a moment
+  than it has to, 1.3 to 1.7 for each that stays void.
+- We wrote the other algorithms ourselves, and their authors might do better. They get finished bases, while the systems they come from
+  derive them from rules. Everything ran in one thread.
 
 **The past.** With 1 million items, `VALID ... AT` and `VALID` both take 0.05 ms, also for an item that has changed 1 million times. `WHY ... AT` takes
-0.08 ms for that item.
+0.07 ms for that item.
 
 **All of crates.io.** The graph of all 4.2 million versions of Rust packages on 2026-12-30 has 6 million items, 21 million bases and 54
-million inputs. In process, it was built in 7.1 s and takes 1,376 MB, of which 392 MB are history. A dry run of a security advisory took 34 us in the
-median. Removing the package `quote`, on which 2.8 million other versions depend, took 0.7 to 0.9 s.
+million inputs. In process, it was built in 7.2 s and takes 1,376 MB, of which 392 MB are history. A dry run of a security advisory took 30 us in the
+median. Removing the package `quote`, on which 2.8 million other versions depend, took 0.65 s.
 
-**Compaction and restart.** For 1 million items with 200 bytes each, `COMPACT` took 3.2 s, during which no read waited longer than 6 ms. A start
-took 0.9 s.
+**Compaction and restart.** For 1 million items with 200 bytes each, `COMPACT` took about 3 s, during which no read waited longer than 5 ms. A start
+took 1.1 s.
 
 ### Method
 
@@ -149,11 +174,12 @@ took 0.9 s.
 - Redis, PostgreSQL and Cinderblock save changes about every second, FalkorDB not at all.
 - Differential dataflow answers much more general queries. It ran with one thread and one update at a time, which does not suit it. It
   is made for batches and several threads.
-- Neo4j was not tested, as it could not be downloaded in the test environment. Memgraph, TigerGraph and RDFox were not tested either.
+- Neo4j was not tested, as it could not be downloaded in the test environment. Memgraph and TigerGraph were not tested either.
 - Two of three workloads are simulated. For the packages, the graph is real, and the removals are partly real (security advisories)
   and partly random. Optional, platform-specific and test dependencies are left out. The comparison uses the versions published
   before 2020 that have not been yanked since.
 - Several clients at once were not measured.
+- RDFox and other systems that spread one update over many cores were not tested. On large machines, they can be faster for large removals.
 
 To run it, with clones of [`crates.io-index`](https://github.com/rust-lang/crates.io-index) and
 [`advisory-db`](https://github.com/rustsec/advisory-db):
@@ -186,8 +212,10 @@ $ DATA=/data ../run.sh
 - At most about 850 million versions, and 4 billion recorded changes. When it is full, the database refuses changes.
 - Compaction needs memory for a second copy of the database, and writes wait for it: about 3 s for 1 million items.
 - A start reads the whole log.
-- A removal that affects millions of items blocks all other commands for up to about a second.
-- If an old item gets another basis on something newer, later removals can take more steps.
+- A removal that affects millions of items blocks all other commands for up to about 1.5 seconds.
+- Each update runs on one core, however many there are.
+- If an old item gets another basis on something newer, later removals can take more steps, see the last two workloads
+  under [Performance](#performance).
 
 **Evidence**
 

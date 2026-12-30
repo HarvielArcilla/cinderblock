@@ -50,7 +50,7 @@ impl<'a> Dataflow<'a> {
                 })
                 .consolidate()
                 .inspect(move |(x, _, d)| seen.borrow_mut().push((*x, *d)))
-                .probe_with(&mut probe);
+                .probe_with(&probe);
             (a, b, c)
         });
         let (of, valid) = Default::default();

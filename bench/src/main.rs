@@ -3,6 +3,7 @@
 //! Usage: cinderblock-bench memory|lineage|crates DATA, with the addresses of the servers in
 //! CINDERBLOCK, REDIS, FALKOR and POSTGRES. Or: cinderblock-bench registry DATA
 mod dataflow;
+mod published;
 mod registry;
 mod resp;
 mod state;
@@ -86,12 +87,65 @@ fn show(t: Duration) -> String {
     }
 }
 
+/// How many items Cinderblock voids for a moment, although they have another basis.
+fn waste(w: &World) {
+    let mut e = Embedded::default();
+    e.load(w);
+    let (mut lost, mut steps, mut brief) = (0, 0, 0);
+    for op in &w.ops {
+        match op {
+            Op::Remove(xs) => {
+                (e.0.steps, e.0.brief) = (0, 0);
+                lost += e.remove(xs).len();
+                steps += e.0.steps;
+                brief += e.0.brief;
+            }
+            Op::Add(x, inputs) => drop(e.add(*x, inputs)),
+            Op::Restore(xs) => drop(e.restore(xs)),
+            Op::Valid(_) => {}
+        }
+    }
+    println!("Removals: {lost} items void, {brief} more for a moment, {steps} steps.\n");
+}
+
+/// The published algorithms, in process, and what they do per item.
+fn algorithms(dir: &str) {
+    use published::{Published, Way};
+    let worlds = [
+        world::agent_memory(),
+        world::lineage(),
+        world::crates(dir),
+        world::references(),
+        world::confirmations(),
+    ];
+    for w in worlds {
+        println!("## {}\n", w.name);
+        let inputs: usize = w.bases.iter().map(|b| b.1.len()).sum();
+        println!(
+            "{} items, {} bases, {inputs} inputs, {} operations.\n",
+            w.items,
+            w.bases.len(),
+            w.ops.len()
+        );
+        let limit = Duration::from_secs(30);
+        waste(&w);
+        let mut all = vec![run(&mut Embedded::default(), &w, limit)];
+        // Anything after the directory leaves out the others.
+        let ways = [Way::DeleteRederive, Way::BackwardForward, Way::Rounds];
+        for way in ways.into_iter().filter(|_| std::env::args().count() < 4) {
+            all.push(run(&mut Published::new(way), &w, limit));
+        }
+        table(&mut all, &[]);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let w = match &args[1][..] {
         "memory" => world::agent_memory(),
         "lineage" => world::lineage(),
         "crates" => world::crates(&args[2]),
+        "algorithms" => return algorithms(&args[2]),
         "registry" => return registry::run(&args[2]),
         _ => panic!("unknown workload"),
     };
@@ -132,18 +186,24 @@ fn main() {
         all.push(run(&mut *s, w, limit));
         memories.push(memory(var));
     }
-    for r in &all {
+    table(&mut all, &memories);
+}
+
+/// Compares all answers and prints the times.
+fn table(all: &mut [Result], memories: &[String]) {
+    for r in &*all {
         let wrong = r.answers.iter().zip(&all[0].answers).position(|(a, b)| a != b);
         assert_eq!(wrong, None, "{} gives another answer", r.name);
         assert!(r.answers.len() == all[0].answers.len() || !r.finished);
     }
-    println!("All {} systems gave the same answers.\n", all.len());
+    println!("All {} gave the same answers.\n", all.len());
     print!("| Mean time (p99) |");
     let kinds: Vec<usize> = (0..6).filter(|&k| !all[0].times[k].is_empty()).collect();
     kinds.iter().for_each(|&k| print!(" {}, {}x |", KINDS[k], all[0].times[k].len()));
     println!(" Load | Memory |\n|---|{}---|---|", "---|".repeat(kinds.len()));
-    for (r, m) in all.iter_mut().zip(memories) {
-        print!("| {}{} |", r.name, if r.finished { "" } else { " (stopped after 300 s)" });
+    for (i, r) in all.iter_mut().enumerate() {
+        let m = memories.get(i).map_or("-", |m| m);
+        print!("| {}{} |", r.name, if r.finished { "" } else { " (stopped)" });
         for &k in &kinds {
             let t = &mut r.times[k];
             t.sort();

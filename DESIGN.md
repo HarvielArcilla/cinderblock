@@ -36,7 +36,7 @@ support. Loops need no separate algorithm.
 
 ### What is proved
 
-67 theorems in total, without `sorry` or additional axioms. The most important ones:
+68 theorems in total, without `sorry` or additional axioms. The most important ones:
 
 | Property | Theorem |
 |---|---|
@@ -47,6 +47,7 @@ support. Loops need no separate algorithm.
 | If no basis is late, only items that lose their last basis are voided, and `rise` has nothing to do | `no_wasted_work` |
 | If each basis is recorded together with its item, no basis is ever late | `order_lasts`, `Ordered.none_late` |
 | A removal that is undone leaves no trace. The order of updates does not matter | `history_does_not_matter` |
+| For a set of inputs, the latest place is all that has to be stored to know whether a basis is early | `latest_is_enough` |
 | `WHY` ends at sources and never goes in circles | `why_ends` |
 | The stored count stays right with one subtraction per use | `count_is_kept` |
 | Forgetting replaced versions and all bases that use them changes no other item, now or later | `forgetting_is_safe` |
@@ -71,6 +72,8 @@ computation from scratch (`proofs/TestEngine.lean`).
 | Keep the place of a void item | No late bases after removal and return. Without it, 7% to 47% of the voided items were voided in vain, and it took 3% to 52% more steps | Proved and simulated |
 | Store identical sets of inputs once | h items with the same k inputs take k + h entries and steps instead of k · h | `sharing_changes_nothing`. The savings depend on the data |
 | Removal and replacement in one update | An item that gets a new basis at once is not reported as void | `update_is_exact` covers mixed updates |
+| Bring items back in the order in which they were found | Places stay close to the number of steps from sources, so fewer bases are late | Measured. The proofs hold for any order |
+| Keep what an update reads of each item in 16 bytes, apart from the rest | Fewer waits for memory | Measured |
 | Graph in memory, content on disk | No disk reads to find out what becomes void | See below |
 
 Rejected:
@@ -112,7 +115,7 @@ Questions about the past are answered from recorded changes ([`History.lean`](pr
 - **Structure.** All records are in one array that only grows, 12 bytes each, and point to the one before of the same item. Every 16th has a link
   further back, which makes any time reachable in O(log n) jumps (Myers 1983). An array per item was tried first. Removing many items took about 35% longer with it,
   as each record went to another place in memory.
-- **Cost.** Removals take 0 to 15% longer over the network than without history. Without the network, it is 16 to 97%, and mostly less than 65%. Reads take the same time.
+- **Cost.** In version 0.2, removals took 0 to 15% longer over the network than without history. Without the network, it was 16 to 97%, and mostly less than 65%. Reads took the same time.
 
 ## Storage
 
@@ -164,15 +167,32 @@ small.
 |---|---|
 | Truth maintenance systems (Doyle 1979, de Kleer 1986) | The model: items with several justifications |
 | Counting and DRed (Gupta, Mumick, Subrahmanian 1993) | Counting without loops, and voiding too much first with loops |
-| Backward/Forward (Motik et al., AAAI 2015), and counting for recursive rules (Motik et al., *Artificial Intelligence* 2019) | The closest relatives, for facts derived by rules. A detailed comparison has not been made |
+| Backward/Forward (Motik et al., AAAI 2015), and counting for recursive rules (Motik et al., *Artificial Intelligence* 2019) | The closest relatives, for facts derived by rules. See the comparison below |
 | Differential dataflow, DBSP | Incremental results for queries |
 | PolyGraph (arXiv 2610.17719) | Sets of sources per item, at most eight |
+
+### Comparison with published algorithms
+
+The three closest algorithms were written for the benchmark ([`published.rs`](bench/src/published.rs)) and run on five workloads, two of them
+made to be bad for Cinderblock. Times are in the [README](README.md#performance).
+
+- **Delete/Rederive** voids everything that loses any basis. It is good if most of that stays void, as in lineage, and bad if items have several bases.
+- **Backward/Forward** searches for another proof before it voids an item. The search gets long where many items confirm each other.
+- **Rounds** counts, as Cinderblock does, but by the round of a computation from scratch in which an item appears. These rounds have to be kept exact, so
+  removals also change items that stay valid. A place only has to be earlier than the places that depend on it, so it can stay as it is. That is the
+  main difference, and its price is late bases.
+
+**A flaw this found.** Up to version 0.2, a set of inputs got the time of its creation as its place, not the latest place of its members. Bases
+looked late that were not. All answers were right, but on agent memory 86,129 items were voided for a moment in vain, where it is 104 now, and removals of
+10 to 999 items took 14 times as long in process. The model in Lean has no such sets, so the proof did not cover this. There is a theorem for it now, and a
+test that nothing is voided in vain if no basis is late.
 
 None of the ingredients is claimed to be new. The contribution is the combination: bases recorded by users, versions,
 explanations, and machine-checked proofs of the algorithm.
 
 ## Open questions
 
+- **More than one core.** Only one works on each update. The steps of a large removal could be shared out. This is not designed yet.
 - **Large removals block other writes** while they run. They may have to be split without showing half of the result.
 - **More than one server.** Uses that cross servers are not designed yet.
 - **Late bases in practice.** How frequent they are is a guess until there is real data.
@@ -196,7 +216,7 @@ design. No difference in speed is expected.
 1. **Algorithm and proofs in Lean.** Done.
 2. **Core in Rust.** Done: it agrees with the Lean model on random updates. A trial with Aeneas, to verify the code itself, is open.
 3. **Comparison** with other databases. The condition was that removals are at least 10 times faster than in PostgreSQL and a graph
-   database. Met with PostgreSQL and FalkorDB, except for the smallest removals in one of three workloads (6 times faster than PostgreSQL). There, the
+   database. Met with PostgreSQL and FalkorDB, except for the smallest removals in one of three workloads (7 times faster than PostgreSQL). There, the
    network takes most of the time. A test with a real workload of a user is open.
 4. **History, compaction and erasure.** Done.
 5. **Next:** large removals without a pause, taking away a single basis, and a way to mark a new version as equivalent. Then replication.
