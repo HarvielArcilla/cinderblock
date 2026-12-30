@@ -20,6 +20,8 @@ speaks the Redis protocol (RESP2), so existing Redis clients for any language ca
 | **Basis** | A set of items that another item is based on. An item can have more than one, and any one is enough |
 | **Version** | One state of the content of an item. A basis refers to exact versions |
 | **Valid**, **void** | An item is valid if it is a source or one of its bases is valid as a whole. Otherwise it is void |
+| **Expected** | An item that others are already based on, but that has not been added yet. It is void until then |
+| **Removed**, **erased** | A removed item can be restored. An erased one is gone for good, with its name and content |
 
 ## Example
 
