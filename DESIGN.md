@@ -36,7 +36,7 @@ support. Loops need no separate algorithm.
 
 ### What is proved
 
-68 theorems in total, without `sorry` or additional axioms. The most important ones:
+67 theorems in total, without `sorry` or additional axioms. The most important ones:
 
 | Property | Theorem |
 |---|---|

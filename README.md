@@ -94,7 +94,7 @@ audit@1 is a source
 
 ## Correctness
 
-- The algorithm is proved in Lean ([`proofs/`](proofs/Cinderblock/Engine.lean), 68 theorems): after any update, with any loops,
+- The algorithm is proved in Lean ([`proofs/`](proofs/Cinderblock/Engine.lean), 67 theorems): after any update, with any loops,
   exactly the right items are valid. The proofs concern the algorithm. The Rust code is tested against it, not verified.
 - The Rust engine agrees with the proved program on 12,000 states ([`tests/lean.trace`](tests/lean.trace)), and with the definition on
   random graphs. After each of these updates, all stored counts are checked.
