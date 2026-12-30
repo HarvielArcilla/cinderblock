@@ -21,15 +21,16 @@ fn agrees_with_the_proved_program() {
     let (mut g, mut n, mut checked) = (Graph::default(), 0, 0);
     for line in include_str!("lean.trace").lines() {
         let mut v = numbers(line);
+        g.begin(0);
         match line.split(' ').next().unwrap() {
             "new" => {
                 (g, n) = (Graph::default(), v[0]);
                 (0..n).for_each(|_| _ = g.add_item().unwrap());
             }
-            "add" if v.len() == 1 => drop(g.add_source(v[0])),
+            "add" if v.len() == 1 => drop(g.add_source(v[0]).unwrap()),
             "add" => drop(g.add_basis(v.remove(0), &mut v).unwrap()),
-            "remove" => drop(g.remove(&v)),
-            "restore" => drop(g.restore(&v)),
+            "remove" => drop(g.remove(&v).unwrap()),
+            "restore" => drop(g.restore(&v).unwrap()),
             "valid" => {
                 assert_eq!((0..n).filter(|&x| g.is_valid(x)).collect::<Vec<_>>(), v);
                 g.check();
@@ -69,6 +70,7 @@ fn random(seed: u64, n: usize, updates: usize, loops: usize) {
     for step in 0..updates {
         let x = r.below(n);
         let mut told: Vec<u32>;
+        g.begin(0);
         match r.below(10) {
             _ if step < n && loops == 0 => {
                 // Each item gets all its bases at once.
@@ -78,7 +80,7 @@ fn random(seed: u64, n: usize, updates: usize, loops: usize) {
                         (0..r.below(4).min(step)).map(|_| r.below(step) as u32).collect();
                     if inputs.is_empty() {
                         sources[step] = true;
-                        told.extend(g.add_source(step as u32));
+                        told.extend(g.add_source(step as u32).unwrap());
                     } else {
                         bases.push((step as u32, inputs.clone()));
                         told.extend(g.add_basis(step as u32, &mut inputs).unwrap());
@@ -90,7 +92,7 @@ fn random(seed: u64, n: usize, updates: usize, loops: usize) {
                 let mut inputs: Vec<u32> = (0..k).map(|_| r.below(n) as u32).collect();
                 if k == 0 {
                     sources[x] = true;
-                    told = g.add_source(x as u32);
+                    told = g.add_source(x as u32).unwrap();
                 } else {
                     bases.push((x as u32, inputs.clone()));
                     told = g.add_basis(x as u32, &mut inputs).unwrap();
@@ -99,12 +101,12 @@ fn random(seed: u64, n: usize, updates: usize, loops: usize) {
             0..7 => {
                 let xs: Vec<u32> = (0..1 + r.below(4)).map(|_| r.below(n) as u32).collect();
                 xs.iter().for_each(|&x| removed[x as usize] = true);
-                told = g.remove(&xs);
+                told = g.remove(&xs).unwrap();
             }
             _ => {
                 let xs: Vec<u32> = (0..1 + r.below(9)).map(|_| r.below(n) as u32).collect();
                 xs.iter().for_each(|&x| removed[x as usize] = false);
-                told = g.restore(&xs);
+                told = g.restore(&xs).unwrap();
             }
         }
         let now = truth(&sources, &removed, &bases);
@@ -121,7 +123,7 @@ fn random(seed: u64, n: usize, updates: usize, loops: usize) {
     // Every explanation ends.
     for x in 0..n as u32 {
         let (mut x, mut steps) = (x, 0);
-        while let Some(basis) = g.why(x) {
+        while let Some(basis) = g.why(x, u64::MAX) {
             assert!(basis.iter().all(|&p| g.is_valid(p)) && steps < n);
             (x, steps) = (basis[0], steps + 1);
         }
@@ -143,8 +145,8 @@ fn removal_only_follows_what_is_lost() {
     let mut g = Graph::default();
     let n = 100_000;
     (0..n).for_each(|_| _ = g.add_item().unwrap());
-    g.add_source(0);
-    g.add_source(1);
+    g.add_source(0).unwrap();
+    g.add_source(1).unwrap();
     for x in 2..n {
         // Everything rests on 0 or 1. Only every hundredth rests on 0 alone.
         g.add_basis(x, &mut vec![0]).unwrap();
@@ -153,17 +155,81 @@ fn removal_only_follows_what_is_lost() {
         }
     }
     g.steps = 0;
-    assert_eq!(g.remove(&[0]).len() as u32, 1 + n / 100 - 1);
+    assert_eq!(g.remove(&[0]).unwrap().len() as u32, 1 + n / 100 - 1);
     assert!(g.steps <= (n + n / 50) as u64);
-    g.restore(&[0]);
+    g.restore(&[0]).unwrap();
     // Items with the same inputs share them.
     let mut g = Graph::default();
     (0..1010).for_each(|_| _ = g.add_item().unwrap());
-    (0..10).for_each(|x| drop(g.add_source(x)));
+    (0..10).for_each(|x| drop(g.add_source(x).unwrap()));
     (10..1010).for_each(|x| drop(g.add_basis(x, &mut (0..10).collect()).unwrap()));
     g.steps = 0;
     assert_eq!(
-        (g.sets(), g.remove(&(0..10).collect::<Vec<_>>()).len(), g.steps),
+        (g.sets(), g.remove(&(0..10).collect::<Vec<_>>()).unwrap().len(), g.steps),
         (1, 1010, 1010 + 1000)
     );
+}
+
+/// Whatever does not fit is refused as a whole.
+#[test]
+fn a_full_graph_says_so() {
+    let mut g = Graph::default();
+    g.limit(3000);
+    let mut refused = 0;
+    let mut r = Random(5);
+    for step in 0..3000 {
+        g.begin(step);
+        let before: Vec<bool> = (0..g.len() as u32).map(|x| g.is_valid(x)).collect();
+        let n = g.len();
+        let result = match r.below(10) {
+            0..2 if n < 60 => g.add_item().and_then(|x| g.add_source(x)),
+            0..5 if n > 9 => {
+                let mut inputs = (0..1 + r.below(4)).map(|_| r.below(n) as u32).collect();
+                g.add_basis(r.below(n) as u32, &mut inputs)
+            }
+            5..8 if n > 9 => g.remove(&[r.below(n) as u32]),
+            _ if n > 9 => g.restore(&[r.below(n) as u32]),
+            _ => continue,
+        };
+        if result.is_err() {
+            refused += 1;
+            assert!((0..before.len()).all(|x| before[x] == g.is_valid(x as u32)));
+        }
+        g.check();
+    }
+    assert!(refused > 500, "{refused}");
+}
+
+#[test]
+fn dry_runs_leave_no_trace() {
+    let mut r = Random(9);
+    let mut g = Graph::default();
+    (0..40).for_each(|_| _ = g.add_item().unwrap());
+    for step in 0..3000 {
+        g.begin(step);
+        let x = r.below(40) as u32;
+        match r.below(6) {
+            0 => drop(g.add_source(x).unwrap()),
+            1 | 2 => {
+                let mut inputs = (0..1 + r.below(3)).map(|_| r.below(40) as u32).collect();
+                drop(g.add_basis(x, &mut inputs).unwrap())
+            }
+            3 => drop(g.remove(&[x]).unwrap()),
+            _ => drop(g.restore(&[x]).unwrap()),
+        }
+        let state =
+            |g: &Graph| (0..40).map(|x| (g.is_valid(x), g.is_removed(x))).collect::<Vec<_>>();
+        let before = state(&g);
+        g.begin(step);
+        let xs = [r.below(40) as u32, r.below(40) as u32];
+        let mut dry = g.dry_remove(&xs);
+        assert_eq!(state(&g), before);
+        g.check();
+        if r.below(4) == 0 {
+            let mut real = g.remove(&xs).unwrap();
+            dry.sort();
+            real.sort();
+            assert_eq!(dry, real);
+        }
+    }
 }

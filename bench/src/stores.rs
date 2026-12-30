@@ -33,24 +33,31 @@ impl Store for Embedded {
         }
     }
     fn add(&mut self, x: u32, inputs: &[u32]) -> Vec<u32> {
+        self.0.begin(now());
         if x as usize == self.0.len() {
             self.0.add_item().unwrap();
         }
         if inputs.is_empty() {
-            self.0.add_source(x)
+            self.0.add_source(x).unwrap()
         } else {
             self.0.add_basis(x, &mut inputs.to_vec()).unwrap()
         }
     }
     fn remove(&mut self, xs: &[u32]) -> Vec<u32> {
-        self.0.remove(xs)
+        self.0.begin(now());
+        self.0.remove(xs).unwrap()
     }
     fn restore(&mut self, xs: &[u32]) -> Vec<u32> {
-        self.0.restore(xs)
+        self.0.begin(now());
+        self.0.restore(xs).unwrap()
     }
     fn valid(&mut self, x: u32) -> bool {
         self.0.is_valid(x)
     }
+}
+
+pub fn now() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64
 }
 
 pub struct Server(Resp);

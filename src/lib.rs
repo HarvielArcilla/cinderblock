@@ -13,16 +13,24 @@
 //! // The advisory is still a basis.
 //! assert_eq!(db.remove(&["scan"], false)?, ["scan@1"]);
 //! assert_eq!(db.remove(&["advisory"], false)?.len(), 3);
-//! assert_eq!(db.is_valid("ticket"), Some(false));
+//! assert_eq!(db.is_valid("ticket", None)?, Some(false));
 //! # Ok::<(), cinderblock::Error>(())
 //! ```
 
+pub mod client;
 mod db;
+mod events;
 pub mod graph;
 mod lists;
 mod log;
 mod protocol;
 pub mod server;
 mod table;
+mod time;
 
 pub use db::{Added, Db, Error};
+
+/// Reads a length of time such as `90d`, `12h`, `30m` or `45s`, in milliseconds.
+pub fn duration(text: &str) -> Option<u64> {
+    time::duration(text)
+}

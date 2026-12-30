@@ -36,7 +36,7 @@ support. Loops need no separate algorithm.
 
 ### What is proved
 
-59 theorems in total, without `sorry` or additional axioms. The most important ones:
+68 theorems in total, without `sorry` or additional axioms. The most important ones:
 
 | Property | Theorem |
 |---|---|
@@ -49,6 +49,7 @@ support. Loops need no separate algorithm.
 | A removal that is undone leaves no trace. The order of updates does not matter | `history_does_not_matter` |
 | `WHY` ends at sources and never goes in circles | `why_ends` |
 | The stored count stays right with one subtraction per use | `count_is_kept` |
+| Forgetting replaced versions and all bases that use them changes no other item, now or later | `forgetting_is_safe` |
 
 The model was also run on 6,000 random updates with loops, each of them undone once. All results were equal to those of a
 computation from scratch (`proofs/TestEngine.lean`).
@@ -96,20 +97,37 @@ Eight workloads with 25,000 to 95,000 items. Steps count the visits of bases.
 
 Without late bases, nothing was voided in vain. The graphs are invented and do not replace a test with real data.
 
+## History
+
+Questions about the past are answered from recorded changes ([`History.lean`](proofs/Cinderblock/History.lean)).
+
+- **What is recorded.** The time whenever an item becomes valid or void, or gets another basis. The latest change until a time
+  gives the state at that time (`lookup_is_exact`), and no entry can be left out (`no_change_can_be_dropped`).
+- **Places are times.** The clock that gives places follows real time (`clock_can_jump`), with room for about 500,000 steps per millisecond.
+  A place only changes when an item becomes valid (`places_change_only_on_rise`), so recording it takes no extra entry. With validity and places,
+  explanations of the past are exact and end at sources, as those of the present do.
+- **Causes are not recorded.** They follow from the order in which items became void (`cause_is_earlier`), and always lead to something that was
+  taken away in the same update (`every_loss_has_a_cause`).
+- **Items to which only one thing happened need no record.** Their place says when.
+- **Structure.** All records are in one array that only grows, 12 bytes each, and point to the one before of the same item. Every 16th has a link
+  further back, which makes any time reachable in O(log n) jumps (Myers 1983). An array per item was tried first. Removing many items took about 35% longer with it,
+  as each record went to another place in memory.
+- **Cost.** Removals take 0 to 15% longer over the network than without history. Without the network, it is 16 to 97%, and mostly less than 65%. Reads take the same time.
+
 ## Storage
 
 | Part | Place |
 |---|---|
 | Ids, bases, uses, places, counts | Memory, in flat arrays with 32-bit numbers instead of pointers |
-| Every change of the graph | Log on disk, written before the reply. Snapshots for a fast start |
+| Every change of the graph | Log on disk, written before the reply. Compaction replaces it with a snapshot |
 | Content of each version | Files on disk that are only appended to, found by position |
-| When each item became valid or void, and by which update | Disk, by item. Answers `WHY ... AS OF` |
 
 Measured: 85 to 160 bytes per item for the graph, and 60 to 80 more for the key and version. With 32-bit numbers, one graph is
-limited to about 2 billion items and 4 billion entries. Snapshots, and the history of what was valid when, are not built yet.
+limited to about 850 million versions, 4 billion entries and 4 billion records of history. History comes on top.
 
-One thread changes the graph, so that updates have a clear order. Content is read by other threads. A dry run is an update
-that is undone from a list of changes.
+Changes run one after another, and reads between them. A dry run is an update that is undone from a list of changes.
+
+A compaction writes the current state as a new log, reads it back, and only then replaces the old one. Reads go on meanwhile.
 
 ### If the graph outgrows memory
 
@@ -180,4 +198,5 @@ design. No difference in speed is expected.
 3. **Comparison** with other databases. The condition was that removals are at least 10 times faster than in PostgreSQL and a graph
    database. Met with PostgreSQL and FalkorDB, except for the smallest removals in one of three workloads (6 times faster than PostgreSQL). There, the
    network takes most of the time. A test with a real workload of a user is open.
-4. **Next:** snapshots and compaction, large removals without a pause, history, and then replication.
+4. **History, compaction and erasure.** Done.
+5. **Next:** large removals without a pause, taking away a single basis, and a way to mark a new version as equivalent. Then replication.

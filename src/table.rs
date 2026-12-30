@@ -76,4 +76,28 @@ impl Table {
         let old = std::mem::replace(&mut self.slots, vec![Slot::default(); size]);
         old.into_iter().filter(|s| s.id != 0).for_each(|s| self.put(s));
     }
+
+    pub fn remove(&mut self, hash: u32, is: impl Fn(u32) -> bool) -> Option<u32> {
+        let mut hole = self.find(hash, is);
+        let id = self.slots[hole].id.checked_sub(1)?;
+        self.len -= 1;
+        // Pull later slots back over the hole unless that would put them before
+        // their home, so that no search ever stops early.
+        let n = self.slots.len();
+        let mut i = hole;
+        loop {
+            i = self.after(i);
+            let slot = self.slots[i];
+            if slot.id == 0 {
+                break;
+            }
+            let back = |from: usize| if from <= i { i - from } else { i + n - from };
+            if back(self.home(slot.hash)) >= back(hole) {
+                self.slots[hole] = slot;
+                hole = i;
+            }
+        }
+        self.slots[hole] = Slot::default();
+        Some(id)
+    }
 }

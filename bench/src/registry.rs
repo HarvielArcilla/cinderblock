@@ -1,4 +1,5 @@
 //! All of crates.io today, only in Cinderblock.
+use crate::stores::now;
 use crate::world::{read_graph, read_removals};
 use cinderblock::graph::Graph;
 use std::time::Instant;
@@ -13,8 +14,9 @@ pub fn run(dir: &str) {
         bases += 1;
         inputs += v.len();
         let start = Instant::now();
+        g.begin(now());
         if v.is_empty() {
-            g.add_source(x);
+            g.add_source(x).unwrap();
         } else {
             g.add_basis(x, &mut v).unwrap();
         }
@@ -24,6 +26,7 @@ pub fn run(dir: &str) {
         "{n} items ({} valid), {bases} bases, {inputs} inputs, {} shared sets. Built in {:.1} s, {} MB, {} bytes per item.\n",
         g.valid(), g.sets(), spent.as_secs_f64(), g.bytes() >> 20, g.bytes() / n
     );
+    println!("Of this, history: {} MB\n", g.history_bytes() >> 20);
     let names: Vec<String> = std::fs::read_to_string(format!("{dir}/crates.names"))
         .unwrap()
         .lines()
@@ -32,15 +35,14 @@ pub fn run(dir: &str) {
     let mut rows = Vec::new();
     for (kind, name, versions) in read_removals(&format!("{dir}/crates.removals")) {
         let start = Instant::now();
-        let void = g.remove(&versions);
+        let void = g.dry_remove(&versions);
         let time = start.elapsed();
         // Versions of packages, without requirements and what was removed itself.
         let fell = void.iter().filter(|&&x| !names[x as usize].contains(' ')).count();
         let own = versions.iter().filter(|v| void.contains(v)).count();
         rows.push((time, kind, name, versions.len(), fell - own, void.len()));
-        g.restore(&versions);
     }
-    println!("| Removed | Versions | Others that can no longer be built | All void items | Time |\n|---|---|---|---|---|");
+    println!("| Removed in a dry run | Versions | Others that can no longer be built | All void items | Time |\n|---|---|---|---|---|");
     let advisories = || rows.iter().filter(|r| r.1 == "advisory");
     let mut top: Vec<_> = advisories().collect();
     top.sort_by_key(|r| std::cmp::Reverse(r.4));
@@ -68,4 +70,15 @@ pub fn run(dir: &str) {
             t[t.len() - 1].as_secs_f64() * 1e3
         );
     }
+    let quote = read_removals(&format!("{dir}/crates.removals"))
+        .into_iter()
+        .find(|r| r.1 == "quote")
+        .unwrap();
+    g.begin(now());
+    let start = Instant::now();
+    let void = g.remove(&quote.2).unwrap().len();
+    println!(
+        "\nRemoving package quote for real: {void} void items in {:.1} ms",
+        start.elapsed().as_secs_f64() * 1e3
+    );
 }

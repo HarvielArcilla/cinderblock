@@ -3,7 +3,7 @@
 //! There is no authentication or encryption. Listen only where every client is trusted.
 
 use crate::protocol::{array, error, int, parse, text, NOTHING, OK};
-use crate::{Db, Error};
+use crate::{time, Db, Error};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Range;
@@ -21,19 +21,36 @@ pub enum Sync {
 
 /// Commands from one client that run before others get a turn.
 const BATCH: usize = 1024;
+/// The most lines of an explanation or a history.
+const LINES: usize = 1000;
+
+/// How the server runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// When a change is saved.
+    pub sync: Sync,
+    /// How many milliseconds of the past `COMPACT` keeps. `None` for all.
+    pub keep: Option<u64>,
+}
 
 #[derive(Default)]
 struct Saved {
+    /// The log is saved up to here.
     to: u64,
+    /// What has been handed to the operating system, and in which file.
+    written: u64,
+    file: Option<Arc<std::fs::File>>,
     busy: bool,
 }
 
 struct Shared {
     db: RwLock<Db>,
-    file: Option<Arc<std::fs::File>>,
+    /// Whoever changes the database holds this first, so that `COMPACT` can keep out changes
+    /// while reads go on.
+    writer: Mutex<()>,
     saved: Mutex<Saved>,
     changed: Condvar,
-    sync: Sync,
+    config: Config,
 }
 
 /// Ends the server. Memory no longer matches the disk, so going on would promise changes
@@ -44,42 +61,65 @@ fn stop(why: impl std::fmt::Display) -> ! {
 }
 
 impl Shared {
-    /// Waits until the log is saved up to `to`. One client saves for all that wait.
-    fn save(&self, to: u64) {
-        let Some(file) = &self.file else { return };
+    /// Says how far the log has been written. Called while nobody else can change it.
+    fn wrote(&self, db: &Db) {
         let mut saved = self.saved.lock().unwrap();
+        (saved.file, saved.written) = db.file();
+    }
+
+    /// Waits until everything written so far is saved. One client saves for all that wait.
+    fn save(&self) {
+        let mut saved = self.saved.lock().unwrap();
+        let to = saved.written;
         while saved.to < to {
             if saved.busy {
                 saved = self.changed.wait(saved).unwrap();
                 continue;
             }
+            let Some(file) = saved.file.clone() else { return };
+            let end = saved.written;
             saved.busy = true;
             drop(saved);
-            let end = file.metadata().unwrap_or_else(|e| stop(e)).len();
             file.sync_data().unwrap_or_else(|e| stop(e));
             saved = self.saved.lock().unwrap();
-            *saved = Saved { to: end, busy: false };
+            saved.to = saved.to.max(end);
+            saved.busy = false;
             self.changed.notify_all();
         }
+    }
+
+    /// Reads go on while the new log is written, and stop only for the exchange.
+    fn compact(&self, keep: Option<u64>) -> io::Result<()> {
+        let _writer = self.writer.lock().unwrap();
+        self.save();
+        let new = self.db.read().unwrap().compacted(keep)?;
+        let mut db = self.db.write().unwrap();
+        let old = std::mem::replace(&mut *db, new);
+        // From here on, the log on disk must be the new one.
+        db.take_over().unwrap_or_else(|e| stop(e));
+        self.wrote(&db);
+        self.saved.lock().unwrap().to = db.file().1;
+        drop(db);
+        drop(old);
+        Ok(())
     }
 }
 
 /// Serves clients until the process ends.
-pub fn serve(listener: TcpListener, db: Db, sync: Sync) -> io::Result<()> {
+pub fn serve(listener: TcpListener, db: Db, config: Config) -> io::Result<()> {
     let shared = Arc::new(Shared {
-        file: db.file(),
         db: RwLock::new(db),
+        writer: Mutex::new(()),
         saved: Mutex::default(),
         changed: Condvar::new(),
-        sync,
+        config,
     });
-    if sync == Sync::EverySecond {
+    shared.wrote(&shared.db.read().unwrap());
+    if config.sync == Sync::EverySecond {
         let shared = shared.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
-            if let Some(file) = &shared.file {
-                file.sync_data().unwrap_or_else(|e| stop(e));
-            }
+            shared.save();
         });
     }
     for stream in listener.incoming() {
@@ -116,24 +156,31 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
         }
         let mut at = 0;
         while at < commands.len() {
-            let word = |c: &[Range<usize>]| input[c[0].clone()].to_ascii_uppercase();
-            let writes = |c: &[Range<usize>]| {
-                matches!(&word(c)[..], b"ADD" | b"EXPECT" | b"REMOVE" | b"RESTORE")
+            let kind = |c: &[Range<usize>]| match &input[c[0].clone()].to_ascii_uppercase()[..] {
+                b"ADD" | b"EXPECT" | b"REMOVE" | b"RESTORE" | b"ERASE" => 1,
+                b"COMPACT" => 2,
+                _ => 0,
             };
-            let kind = writes(&commands[at]);
-            let run = commands[at..].iter().take_while(|c| writes(c) == kind).count();
+            let this = kind(&commands[at]);
+            let run = commands[at..].iter().take_while(|c| kind(c) == this).count();
             let these = &commands[at..at + run];
-            if kind {
-                let mut db = shared.db.write().unwrap();
-                these.iter().for_each(|c| change(&mut db, &input, c, &mut out));
-                let to = db.write().unwrap_or_else(|e| stop(e));
-                drop(db);
-                if shared.sync == Sync::Always {
-                    shared.save(to);
+            match this {
+                0 => {
+                    let db = shared.db.read().unwrap();
+                    these.iter().for_each(|c| query(&db, &input, c, &mut out));
                 }
-            } else {
-                let db = shared.db.read().unwrap();
-                these.iter().for_each(|c| query(&db, &input, c, &mut out));
+                1 => {
+                    let _writer = shared.writer.lock().unwrap();
+                    let mut db = shared.db.write().unwrap();
+                    these.iter().for_each(|c| change(&mut db, &input, c, &mut out));
+                    db.write().unwrap_or_else(|e| stop(e));
+                    shared.wrote(&db);
+                }
+                _ => these.iter().for_each(|c| compact(shared, &input, c, &mut out)),
+            }
+            // Also after a read, as what it saw may not be saved yet.
+            if shared.config.sync == Sync::Always {
+                shared.save();
             }
             at += run;
         }
@@ -228,6 +275,11 @@ fn try_change(
     }
     let words = words(input, command).ok_or(None)?;
     let mut items = &words[..];
+    if name == b"ERASE" {
+        let [item] = items else { return Err(None) };
+        texts(out, &db.erase(item).map_err(Some)?);
+        return Ok(());
+    }
     if name == b"RESTORE" {
         if items.is_empty() {
             return Err(None);
@@ -268,19 +320,61 @@ fn try_change(
     Ok(())
 }
 
+fn compact(shared: &Shared, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) {
+    let keep = match &words(input, command).unwrap_or_default()[..] {
+        [] => shared.config.keep,
+        [keep, length] if is(keep, "KEEP") => match (is(length, "ALL"), time::duration(length)) {
+            (true, _) => None,
+            (_, Some(ms)) => Some(ms),
+            _ => {
+                return error(
+                    out,
+                    "KEEP takes ALL or a length of time such as 90d, 12h, 30m or 45s",
+                )
+            }
+        },
+        _ => return error(out, "wrong arguments"),
+    };
+    match shared.compact(keep) {
+        Ok(()) => out.extend(OK),
+        Err(e) => error(out, e),
+    }
+}
+
 fn query(db: &Db, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) {
     let name = input[command[0].clone()].to_ascii_uppercase();
     let words = words(input, command).unwrap_or_default();
+    // The last two words can give a time.
+    let (words, at) = match &words[..] {
+        [more @ .., word, t] if !more.is_empty() && (is(word, "AT") || is(word, "SINCE")) => {
+            match time::parse(t) {
+                Some(ms) => (more, Some((is(word, "SINCE"), ms))),
+                None => {
+                    return error(
+                        out,
+                        "times look like 2026-12-30, 2026-12-30T09:15:00Z or 1798622100250",
+                    )
+                }
+            }
+        }
+        all => (all, None),
+    };
+    let (since, at) = match at {
+        Some((true, ms)) => (Some(ms), None),
+        Some((false, ms)) => (None, Some(ms)),
+        None => (None, None),
+    };
     let list = |out: &mut Vec<u8>, r: Result<Vec<String>, Error>| match r {
         Ok(l) => texts(out, &l),
         Err(e) => error(out, e),
     };
-    match (&name[..], &words[..]) {
-        (b"VALID", [item]) => match db.is_valid(item) {
-            Some(yes) => int(out, yes as u8),
-            None => out.extend(NOTHING),
+    match (&name[..], words) {
+        (b"VALID", [item]) if since.is_none() => match db.is_valid(item, at) {
+            Ok(Some(yes)) => int(out, yes as u8),
+            Ok(None) => out.extend(NOTHING),
+            Err(e) => error(out, e),
         },
-        (b"GET", [item]) => match db.get(item) {
+        (b"GET", [item]) if since.is_none() => match db.get(item, at) {
             Ok(Some(value)) => {
                 out.extend(format!("${}\r\n", value.len()).bytes());
                 out.extend(value);
@@ -289,17 +383,18 @@ fn query(db: &Db, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) {
             Ok(None) => out.extend(NOTHING),
             Err(e) => error(out, e),
         },
-        (b"WHY", [item]) => list(out, db.why(item, 1000)),
-        (b"USES", [item]) => list(out, db.uses(item)),
+        (b"WHY", [item]) if since.is_none() => list(out, db.why(item, at, LINES)),
+        (b"CHANGES", [item]) if at.is_none() => list(out, db.changes(item, since, LINES)),
+        (b"USES", [item]) if at.is_none() && since.is_none() => list(out, db.uses(item)),
         (b"INFO", []) => {
             let lines: String = db.info().iter().map(|(k, v)| format!("{k}:{v}\r\n")).collect();
             text(out, &lines);
         }
         (b"PING", []) => out.extend(b"+PONG\r\n"),
         (b"COMMAND" | b"CLIENT", _) => out.extend(OK),
-        _ => error(
-            out,
-            format!("unknown command or wrong arguments: {}", String::from_utf8_lossy(&name)),
-        ),
+        _ => {
+            let name = String::from_utf8_lossy(&name);
+            error(out, format!("unknown command or wrong arguments: {name}"));
+        }
     }
 }

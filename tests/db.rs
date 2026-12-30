@@ -15,6 +15,7 @@ fn dir(name: &str) -> PathBuf {
 fn versions() {
     let d = dir("versions");
     let mut db = Db::open(&d).unwrap();
+    db.set_time(1_767_225_600_000);
     db.add("data", Some(b"1,2"), &[]).unwrap();
     let a = db.add("model", Some(b"m"), &["data"]).unwrap();
     assert_eq!(
@@ -26,27 +27,33 @@ fn versions() {
     let a = db.add("data", Some(b"1,3"), &[]).unwrap();
     assert_eq!(a.item, "data@2");
     assert_eq!(a.void, ["data@1", "model@1"]);
-    assert_eq!(db.is_valid("model"), Some(false));
+    assert_eq!(db.is_valid("model", None).unwrap(), Some(false));
     assert_eq!(
-        db.why("model", 9).unwrap(),
-        ["model@1 is void", "a basis of model@1 fails: data@1 was replaced"]
+        db.why("model", None, 9).unwrap(),
+        [
+            "model@1 is void since 2026-01-01T00:00:00.000Z, as data@1 was replaced",
+            "a basis of model@1 fails: data@1 is replaced"
+        ]
     );
     // Another basis brings the model back.
     assert_eq!(db.add("model", None, &["data"]).unwrap().valid, ["model@1"]);
-    assert_eq!(db.why("model", 9).unwrap(), ["model@1 is based on data@2", "data@2 is a source"]);
-    assert_eq!(db.get("data@1").unwrap().unwrap(), b"1,2");
-    assert_eq!(db.get("data").unwrap().unwrap(), b"1,3");
+    assert_eq!(
+        db.why("model", None, 9).unwrap(),
+        ["model@1 is based on data@2", "data@2 is a source"]
+    );
+    assert_eq!(db.get("data@1", None).unwrap().unwrap(), b"1,2");
+    assert_eq!(db.get("data", None).unwrap().unwrap(), b"1,3");
     assert_eq!(db.uses("data").unwrap(), ["model@1"]);
     assert!(matches!(db.restore(&["data@1"]), Err(Error::Replaced(_))));
     assert!(matches!(db.add("data", Some(b"x"), &["data"]), Err(Error::BasedOnReplaced(_))));
     assert!(matches!(db.add("a@b", None, &[]), Err(Error::BadKey(_))));
     assert!(matches!(db.add("new", None, &["nothing"]), Err(Error::Unknown(_))));
-    assert_eq!(db.is_valid("new"), None);
+    assert_eq!(db.is_valid("new", None).unwrap(), None);
     // A version that rests on the old one through another item falls with it.
     db.add("report", Some(b"r"), &["model"]).unwrap();
     let a = db.add("model", Some(b"m2"), &["report"]).unwrap();
     assert_eq!(
-        (a.valid.len(), db.is_valid("model"), db.is_valid("report")),
+        (a.valid.len(), db.is_valid("model", None).unwrap(), db.is_valid("report", None).unwrap()),
         (0, Some(false), Some(false))
     );
     db.graph().check();
@@ -61,8 +68,8 @@ fn expected_items() {
     assert!(!db.expect("lib").unwrap());
     db.add("app", None, &["lib"]).unwrap();
     assert_eq!(
-        db.why("app", 9).unwrap(),
-        ["app@1 is void", "a basis of app@1 fails: lib@0 is expected"]
+        db.why("app", None, 9).unwrap(),
+        ["app@1 is void", "a basis of app@1 fails: lib is expected"]
     );
     // The item is what was expected, and not a newer version.
     let a = db.add("lib", Some(b"code"), &[]).unwrap();
@@ -82,11 +89,17 @@ fn dry_runs_change_nothing() {
     db.add("c", None, &[]).unwrap();
     db.add("c", None, &["b"]).unwrap();
     assert_eq!(db.remove(&["a"], true).unwrap(), ["a@1", "b@1"]);
-    assert_eq!((db.is_valid("a"), db.is_valid("b")), (Some(true), Some(true)));
+    assert_eq!(
+        (db.is_valid("a", None).unwrap(), db.is_valid("b", None).unwrap()),
+        (Some(true), Some(true))
+    );
     assert_eq!(db.remove(&["a"], false).unwrap(), ["a@1", "b@1"]);
     // What is already removed stays so.
     assert_eq!(db.remove(&["a", "c"], true).unwrap(), ["c@1"]);
-    assert_eq!((db.is_valid("a"), db.is_valid("c")), (Some(false), Some(true)));
+    assert_eq!(
+        (db.is_valid("a", None).unwrap(), db.is_valid("c", None).unwrap()),
+        (Some(false), Some(true))
+    );
     db.graph().check();
 }
 
@@ -151,7 +164,7 @@ fn server_speaks_the_protocol() {
 #[test]
 fn confirmed_changes_survive_a_kill() {
     let d = dir("kill");
-    for round in 0..5 {
+    for round in 0..10 {
         let mut server = Server::start(&d, 17502);
         let clients: Vec<_> = (0..4)
             .map(|c| {
@@ -172,17 +185,63 @@ fn confirmed_changes_survive_a_kill() {
                 })
             })
             .collect();
+        // One more client compacts the log again and again.
+        let mut s = server.connect();
+        let compacting = std::thread::spawn(move || {
+            let mut buffer = [0; 200];
+            let mut n = 0;
+            while s.write_all(b"COMPACT\r\n").is_ok() && matches!(s.read(&mut buffer), Ok(5)) {
+                assert!(buffer.starts_with(b"+OK"));
+                n += 1;
+            }
+            n
+        });
         std::thread::sleep(std::time::Duration::from_millis(150));
         server.0.kill().unwrap();
         server.0.wait().unwrap();
         let done: Vec<i32> = clients.into_iter().map(|c| c.join().unwrap()).collect();
         assert!(done.iter().all(|&n| n > 0));
+        assert!(compacting.join().unwrap() > 0);
         let db = Db::open(&d).unwrap();
         for (c, n) in done.iter().enumerate() {
             for i in 0..*n {
-                assert_eq!(db.is_valid(&format!("r{round}c{c}i{i}")), Some(true));
+                assert_eq!(db.is_valid(&format!("r{round}c{c}i{i}"), None).unwrap(), Some(true));
             }
         }
     }
+    std::fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn command_line() {
+    let d = dir("cli");
+    let server = Server::start(&d, 17503);
+    let run = |words: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cinderblock"))
+            .args(["cli", "--connect", "127.0.0.1:17503"])
+            .args(words)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        (String::from_utf8(out.stdout).unwrap(), out.status.success())
+    };
+    let input = "ADD scan VALUE \"two words\"\nADD ticket BASED ON scan\nGET scan\n\nREMOVE scan\nVALID x\n";
+    assert_eq!(
+        run(&[], input),
+        ("scan@1\n  now valid: scan@1\nticket@1\n  now valid: ticket@1\ntwo words\nscan@1\nticket@1\n(no such item)\n".into(), true)
+    );
+    assert_eq!(run(&["VALID", "ticket", "AT", "2020-01-01"], "").0, "(no such item)\n");
+    assert!(run(&["CHANGES", "ticket", "SINCE", "2020-01-01"], "")
+        .0
+        .contains("became void, as scan@1 was removed"));
+    assert!(!run(&["VALID", "ticket", "AT", "yesterday"], "").1);
+    assert_eq!(run(&["COMPACT", "KEEP", "0s"], ""), ("OK\n".into(), true));
+    assert!(run(&["VALID", "ticket", "AT", "2020-01-01"], "")
+        .0
+        .contains("history is only kept from"));
+    drop(server);
     std::fs::remove_dir_all(d).unwrap();
 }

@@ -11,6 +11,15 @@ impl List {
     pub fn len(self) -> usize {
         self.len as usize
     }
+
+    /// Numbers that one more may take.
+    pub fn growth(self) -> usize {
+        if self.len.is_power_of_two() {
+            2 * self.len as usize
+        } else {
+            0
+        }
+    }
 }
 
 /// Lists only grow. Each has room for the next power of two, and moves when that is
@@ -39,11 +48,17 @@ impl Lists {
         }
     }
 
+    /// Numbers in use, including what is free again. Whoever adds to a list makes sure that
+    /// this stays below 2^32.
+    pub fn len(&self) -> usize {
+        self.pool.len()
+    }
+
     fn room(&mut self, class: usize) -> u32 {
         self.free[class].pop().unwrap_or_else(|| {
-            let at = u32::try_from(self.pool.len() + (1 << class)).expect("too many entries");
-            self.pool.resize(at as usize, 0);
-            at - (1 << class)
+            let at = self.pool.len();
+            self.pool.resize(at + (1 << class), 0);
+            at as u32
         })
     }
 
@@ -76,9 +91,9 @@ impl Lists {
         if let [one] = values {
             return List { at: *one, len: 1 };
         }
-        let at = u32::try_from(self.pool.len() + values.len()).expect("too many entries");
+        let at = self.pool.len() as u32;
         self.pool.extend(values);
-        List { at: at - values.len() as u32, len: values.len() as u32 }
+        List { at, len: values.len() as u32 }
     }
 
     pub fn bytes(&self) -> usize {

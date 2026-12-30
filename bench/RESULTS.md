@@ -1,6 +1,6 @@
 # Raw results
 
-Two runs of `run.sh`, one after the other, on 2026-12-30.
+Two runs of `run.sh`, one after the other, with version 0.2.0 on 2026-12-30.
 
 # Run 1
 
@@ -8,76 +8,80 @@ Two runs of `run.sh`, one after the other, on 2026-12-30.
 
 300000 items, 372209 bases, 631290 inputs, 50000 operations.
 
-Graph of Cinderblock: 34 MB, 195146 sets of inputs
+Graph of Cinderblock: 44 MB, 195146 sets of inputs
 
 All 6 systems gave the same answers.
 
 | Mean time (p99) | Valid?, 35059x | Add, 12451x | Restore, 501x | Remove, <10, 1752x | Remove, 10-999, 237x | Load | Memory |
 |---|---|---|---|---|---|---|---|
-| Cinderblock, in process | 0.14 us (0.50 us) | 0.44 us (1.13 us) | 2.54 us (29 us) | 4.99 us (78 us) | 172 us (1743 us) | 0.1 s | - |
-| Differential dataflow, in process | 0.51 us (1.13 us) | 305 us (1342 us) | 1496 us (9117 us) | 950 us (4451 us) | 4657 us (27.1 ms) | 1.1 s | - |
-| Cinderblock | 47 us (93 us) | 55 us (103 us) | 60 us (164 us) | 62 us (186 us) | 285 us (2416 us) | 1.3 s | 76 MB |
-| Redis (script) | 52 us (110 us) | 120 us (273 us) | 314 us (2435 us) | 429 us (3859 us) | 4461 us (50.8 ms) | 8.2 s | 226 MB |
-| FalkorDB | 166 us (323 us) | 6189 us (11.8 ms) | 22.9 ms (110.6 ms) | 19.5 ms (124.7 ms) | 69.2 ms (368.6 ms) | 12.8 s | 195 MB |
-| PostgreSQL | 100 us (211 us) | 575 us (938 us) | 2166 us (13.0 ms) | 3029 us (18.5 ms) | 16.2 ms (140.4 ms) | 1.5 s | - |
+| Cinderblock, in process | 0.20 us (0.58 us) | 0.69 us (1.48 us) | 3.64 us (40 us) | 7.61 us (110 us) | 265 us (2683 us) | 0.2 s | - |
+| Differential dataflow, in process | 0.58 us (1.28 us) | 425 us (1867 us) | 2047 us (12.2 ms) | 1325 us (6219 us) | 6148 us (43.9 ms) | 1.8 s | - |
+| Cinderblock | 48 us (121 us) | 57 us (142 us) | 65 us (226 us) | 66 us (261 us) | 365 us (2713 us) | 1.4 s | 84 MB |
+| Redis (script) | 49 us (126 us) | 121 us (294 us) | 328 us (2467 us) | 455 us (4312 us) | 4762 us (53.1 ms) | 8.4 s | 224 MB |
+| FalkorDB | 173 us (315 us) | 6221 us (12.6 ms) | 22.8 ms (114.5 ms) | 19.6 ms (124.6 ms) | 68.3 ms (336.5 ms) | 13.4 s | 198 MB |
+| PostgreSQL | 97 us (194 us) | 495 us (880 us) | 1930 us (12.0 ms) | 2948 us (17.8 ms) | 16.8 ms (134.8 ms) | 1.4 s | - |
 
 ## Data and ML lineage
 
 352500 items, 427439 bases, 813306 inputs, 600 operations.
 
-Graph of Cinderblock: 35 MB, 258087 sets of inputs
+Graph of Cinderblock: 51 MB, 258087 sets of inputs
 
 All 6 systems gave the same answers.
 
 | Mean time (p99) | Restore, 300x | Remove, <10, 43x | Remove, 10-999, 205x | Remove, 1000+, 52x | Load | Memory |
 |---|---|---|---|---|---|---|
-| Cinderblock, in process | 138 us (1599 us) | 1.22 us (2.48 us) | 30 us (159 us) | 566 us (1641 us) | 0.2 s | - |
-| Differential dataflow, in process | 6250 us (47.7 ms) | 411 us (999 us) | 2683 us (11.7 ms) | 23.6 ms (73.5 ms) | 1.2 s | - |
-| Cinderblock | 666 us (5640 us) | 110 us (280 us) | 268 us (892 us) | 2614 us (6053 us) | 1.7 s | 77 MB |
-| Redis (script) | 22.4 ms (227.8 ms) | 241 us (477 us) | 4606 us (23.9 ms) | 80.9 ms (225.8 ms) | 10.3 s | 295 MB |
-| FalkorDB | 84.4 ms (467.5 ms) | 6868 us (10.5 ms) | 18.8 ms (50.9 ms) | 143.0 ms (471.0 ms) | 18.6 s | 259 MB |
-| PostgreSQL | 68.6 ms (592.1 ms) | 706 us (1219 us) | 8534 us (41.1 ms) | 119.4 ms (284.3 ms) | 2.0 s | - |
+| Cinderblock, in process | 155 us (1623 us) | 1.79 us (9.22 us) | 48 us (251 us) | 823 us (2354 us) | 0.2 s | - |
+| Differential dataflow, in process | 5815 us (42.8 ms) | 409 us (709 us) | 2606 us (11.7 ms) | 21.6 ms (43.6 ms) | 1.1 s | - |
+| Cinderblock | 696 us (6017 us) | 90 us (224 us) | 290 us (1069 us) | 2907 us (7322 us) | 1.7 s | 88 MB |
+| Redis (script) | 23.2 ms (266.0 ms) | 269 us (989 us) | 4902 us (26.5 ms) | 82.0 ms (209.8 ms) | 11.3 s | 293 MB |
+| FalkorDB | 80.2 ms (507.5 ms) | 7041 us (15.8 ms) | 17.7 ms (51.3 ms) | 134.9 ms (314.7 ms) | 18.3 s | 248 MB |
+| PostgreSQL | 67.7 ms (589.9 ms) | 653 us (1084 us) | 8210 us (41.3 ms) | 118.1 ms (277.7 ms) | 2.2 s | - |
 
 ## Rust packages (real)
 
 237536 items, 400498 bases, 1013385 inputs, 2332 operations.
 
-Graph of Cinderblock: 19 MB, 62051 sets of inputs
+Graph of Cinderblock: 46 MB, 62051 sets of inputs
 
 All 6 systems gave the same answers.
 
 | Mean time (p99) | Restore, 1166x | Remove, <10, 750x | Remove, 10-999, 354x | Remove, 1000+, 62x | Load | Memory |
 |---|---|---|---|---|---|---|
-| Cinderblock, in process | 48 us (1283 us) | 3.01 us (3.62 us) | 8.60 us (83 us) | 828 us (7660 us) | 0.1 s | - |
-| Differential dataflow, in process | 5146 us (138.6 ms) | 330 us (992 us) | 2498 us (11.8 ms) | 78.3 ms (383.7 ms) | 1.0 s | - |
-| Cinderblock | 348 us (10.7 ms) | 58 us (172 us) | 134 us (588 us) | 5148 us (33.3 ms) | 1.3 s | 46 MB |
-| Redis (script) | 21.7 ms (825.7 ms) | 132 us (499 us) | 4758 us (32.0 ms) | 299.4 ms (2104.2 ms) | 8.2 s | 285 MB |
-| FalkorDB | 58.0 ms (1291.5 ms) | 2969 us (9945 us) | 13.8 ms (84.1 ms) | 340.3 ms (2213.8 ms) | 18.4 s | 283 MB |
-| PostgreSQL | 50.5 ms (1703.0 ms) | 636 us (2036 us) | 7181 us (56.0 ms) | 355.0 ms (2333.1 ms) | 1.6 s | - |
+| Cinderblock, in process | 97 us (2771 us) | 7.24 us (9.50 us) | 23 us (161 us) | 1862 us (15.5 ms) | 0.1 s | - |
+| Differential dataflow, in process | 5134 us (135.3 ms) | 331 us (1001 us) | 2477 us (12.1 ms) | 78.6 ms (389.7 ms) | 1.7 s | - |
+| Cinderblock | 446 us (10.7 ms) | 67 us (260 us) | 175 us (782 us) | 6419 us (63.3 ms) | 1.5 s | 73 MB |
+| Redis (script) | 22.7 ms (858.0 ms) | 143 us (524 us) | 4921 us (34.4 ms) | 307.5 ms (2332.4 ms) | 9.3 s | 295 MB |
+| FalkorDB | 62.8 ms (1432.1 ms) | 3264 us (9763 us) | 14.9 ms (86.5 ms) | 385.3 ms (2221.0 ms) | 19.1 s | 331 MB |
+| PostgreSQL | 60.1 ms (1815.0 ms) | 697 us (2067 us) | 7938 us (64.7 ms) | 418.9 ms (3284.3 ms) | 2.0 s | - |
 
 ## All of crates.io today
 
-6000268 items (5896988 valid), 21430163 bases, 53632395 inputs, 2075909 shared sets. Built in 5.2 s, 920 MB, 160 bytes per item.
+6000268 items (5896988 valid), 21430163 bases, 53632395 inputs, 2075909 shared sets. Built in 7.1 s, 1376 MB, 240 bytes per item.
 
-| Removed | Versions | Others that can no longer be built | All void items | Time |
+Of this, history: 392 MB
+
+| Removed in a dry run | Versions | Others that can no longer be built | All void items | Time |
 |---|---|---|---|---|
-| advisory RUSTSEC-2026-0548 | 119 | 93503 | 119325 | 10.7 ms |
-| advisory RUSTSEC-2026-0367 | 114 | 93438 | 119218 | 13.9 ms |
-| advisory RUSTSEC-2026-0368 | 114 | 93438 | 119218 | 10.5 ms |
-| advisory RUSTSEC-2026-0369 | 114 | 93438 | 119218 | 11.1 ms |
-| advisory RUSTSEC-2026-0429 | 114 | 93438 | 119218 | 12.3 ms |
-| package quote | 95 | 2759498 | 4002114 | 657.4 ms |
-| package proc-macro2 | 167 | 2758882 | 4003395 | 684.6 ms |
-| package syn | 348 | 2740318 | 3975616 | 484.1 ms |
-| package serde | 313 | 2362344 | 3392076 | 407.8 ms |
-| package itoa | 38 | 2229420 | 3128696 | 383.6 ms |
-| package unicode-ident | 27 | 2167594 | 3187927 | 603.2 ms |
-| package thiserror-impl | 97 | 2018640 | 2928315 | 317.7 ms |
-| package thiserror | 98 | 2018542 | 2928110 | 348.8 ms |
+| advisory RUSTSEC-2026-0548 | 119 | 93503 | 119325 | 32.5 ms |
+| advisory RUSTSEC-2026-0367 | 114 | 93438 | 119218 | 30.8 ms |
+| advisory RUSTSEC-2026-0368 | 114 | 93438 | 119218 | 26.7 ms |
+| advisory RUSTSEC-2026-0369 | 114 | 93438 | 119218 | 27.8 ms |
+| advisory RUSTSEC-2026-0429 | 114 | 93438 | 119218 | 28.0 ms |
+| package quote | 95 | 2759498 | 4002114 | 1171.9 ms |
+| package proc-macro2 | 167 | 2758882 | 4003395 | 1172.2 ms |
+| package syn | 348 | 2740318 | 3975616 | 1134.8 ms |
+| package serde | 313 | 2362344 | 3392076 | 1486.1 ms |
+| package itoa | 38 | 2229420 | 3128696 | 789.4 ms |
+| package unicode-ident | 27 | 2167594 | 3187927 | 944.0 ms |
+| package thiserror-impl | 97 | 2018640 | 2928315 | 790.1 ms |
+| package thiserror | 98 | 2018542 | 2928110 | 792.6 ms |
 
-985 of kind advisory: median 15.1 us, p99 20.2 ms, slowest 336.8 ms
+985 of kind advisory: median 34.2 us, p99 101.6 ms, slowest 669.8 ms
 
-177128 of kind package: median 2.2 us, p99 1.2 ms, slowest 850.9 ms
+177128 of kind package: median 4.9 us, p99 2.9 ms, slowest 1486.1 ms
+
+Removing package quote for real: 4002114 void items in 679.1 ms
 
 # Run 2
 
@@ -85,73 +89,77 @@ All 6 systems gave the same answers.
 
 300000 items, 372209 bases, 631290 inputs, 50000 operations.
 
-Graph of Cinderblock: 34 MB, 195146 sets of inputs
+Graph of Cinderblock: 44 MB, 195146 sets of inputs
 
 All 6 systems gave the same answers.
 
 | Mean time (p99) | Valid?, 35059x | Add, 12451x | Restore, 501x | Remove, <10, 1752x | Remove, 10-999, 237x | Load | Memory |
 |---|---|---|---|---|---|---|---|
-| Cinderblock, in process | 0.14 us (0.49 us) | 0.46 us (1.27 us) | 2.59 us (28 us) | 4.96 us (73 us) | 174 us (1627 us) | 0.1 s | - |
-| Differential dataflow, in process | 0.59 us (1.24 us) | 376 us (1560 us) | 1826 us (11.6 ms) | 1163 us (5638 us) | 5491 us (32.2 ms) | 1.1 s | - |
-| Cinderblock | 48 us (109 us) | 57 us (123 us) | 63 us (222 us) | 65 us (209 us) | 336 us (2437 us) | 1.5 s | 76 MB |
-| Redis (script) | 43 us (116 us) | 110 us (275 us) | 306 us (2419 us) | 433 us (3964 us) | 5133 us (48.5 ms) | 7.7 s | 224 MB |
-| FalkorDB | 178 us (341 us) | 6427 us (13.7 ms) | 23.6 ms (114.5 ms) | 20.3 ms (134.3 ms) | 70.6 ms (345.6 ms) | 14.0 s | 207 MB |
-| PostgreSQL | 102 us (208 us) | 602 us (1003 us) | 2259 us (13.8 ms) | 3136 us (19.9 ms) | 16.7 ms (151.3 ms) | 1.8 s | - |
+| Cinderblock, in process | 0.21 us (0.60 us) | 0.71 us (1.64 us) | 4.06 us (49 us) | 7.95 us (117 us) | 292 us (3046 us) | 0.2 s | - |
+| Differential dataflow, in process | 0.56 us (1.23 us) | 336 us (1485 us) | 1609 us (10.4 ms) | 1047 us (5102 us) | 5068 us (27.0 ms) | 1.2 s | - |
+| Cinderblock | 47 us (90 us) | 56 us (103 us) | 62 us (195 us) | 63 us (205 us) | 353 us (3032 us) | 1.4 s | 84 MB |
+| Redis (script) | 45 us (102 us) | 111 us (243 us) | 305 us (2471 us) | 426 us (3948 us) | 4787 us (52.5 ms) | 6.9 s | 227 MB |
+| FalkorDB | 174 us (328 us) | 6243 us (12.8 ms) | 23.1 ms (112.1 ms) | 19.6 ms (125.5 ms) | 69.4 ms (309.7 ms) | 14.7 s | 187 MB |
+| PostgreSQL | 99 us (205 us) | 584 us (1007 us) | 2214 us (12.6 ms) | 3048 us (19.2 ms) | 16.1 ms (148.3 ms) | 1.7 s | - |
 
 ## Data and ML lineage
 
 352500 items, 427439 bases, 813306 inputs, 600 operations.
 
-Graph of Cinderblock: 35 MB, 258087 sets of inputs
+Graph of Cinderblock: 51 MB, 258087 sets of inputs
 
 All 6 systems gave the same answers.
 
 | Mean time (p99) | Restore, 300x | Remove, <10, 43x | Remove, 10-999, 205x | Remove, 1000+, 52x | Load | Memory |
 |---|---|---|---|---|---|---|
-| Cinderblock, in process | 148 us (1809 us) | 1.39 us (3.39 us) | 32 us (159 us) | 601 us (1688 us) | 0.2 s | - |
-| Differential dataflow, in process | 9055 us (72.2 ms) | 660 us (1138 us) | 3914 us (15.9 ms) | 33.5 ms (72.1 ms) | 1.7 s | - |
-| Cinderblock | 751 us (7673 us) | 104 us (255 us) | 300 us (1045 us) | 2856 us (6651 us) | 1.9 s | 77 MB |
-| Redis (script) | 24.7 ms (272.0 ms) | 608 us (11.1 ms) | 5125 us (25.8 ms) | 90.4 ms (263.7 ms) | 11.6 s | 295 MB |
-| FalkorDB | 91.5 ms (598.0 ms) | 7448 us (18.6 ms) | 20.5 ms (64.1 ms) | 151.2 ms (436.6 ms) | 18.9 s | 253 MB |
-| PostgreSQL | 78.3 ms (752.7 ms) | 820 us (1441 us) | 9154 us (44.8 ms) | 133.6 ms (303.3 ms) | 2.2 s | - |
+| Cinderblock, in process | 163 us (2017 us) | 1.72 us (4.48 us) | 48 us (261 us) | 840 us (2393 us) | 0.2 s | - |
+| Differential dataflow, in process | 6377 us (45.2 ms) | 441 us (1213 us) | 2838 us (12.2 ms) | 23.6 ms (44.5 ms) | 1.0 s | - |
+| Cinderblock | 671 us (5889 us) | 83 us (240 us) | 273 us (927 us) | 2838 us (7233 us) | 1.6 s | 88 MB |
+| Redis (script) | 22.1 ms (218.9 ms) | 229 us (419 us) | 4444 us (22.7 ms) | 79.5 ms (213.0 ms) | 10.5 s | 294 MB |
+| FalkorDB | 80.6 ms (508.2 ms) | 6662 us (10.2 ms) | 18.0 ms (54.9 ms) | 135.7 ms (333.2 ms) | 18.0 s | 249 MB |
+| PostgreSQL | 68.1 ms (663.6 ms) | 702 us (1283 us) | 8229 us (40.2 ms) | 120.9 ms (285.3 ms) | 1.7 s | - |
 
 ## Rust packages (real)
 
 237536 items, 400498 bases, 1013385 inputs, 2332 operations.
 
-Graph of Cinderblock: 19 MB, 62051 sets of inputs
+Graph of Cinderblock: 46 MB, 62051 sets of inputs
 
 All 6 systems gave the same answers.
 
 | Mean time (p99) | Restore, 1166x | Remove, <10, 750x | Remove, 10-999, 354x | Remove, 1000+, 62x | Load | Memory |
 |---|---|---|---|---|---|---|
-| Cinderblock, in process | 50 us (1481 us) | 2.69 us (4.66 us) | 8.25 us (91 us) | 884 us (7333 us) | 0.1 s | - |
-| Differential dataflow, in process | 5969 us (148.2 ms) | 358 us (975 us) | 2860 us (16.7 ms) | 87.1 ms (365.4 ms) | 1.1 s | - |
-| Cinderblock | 392 us (10.8 ms) | 68 us (245 us) | 163 us (662 us) | 5386 us (32.3 ms) | 1.5 s | 46 MB |
-| Redis (script) | 22.7 ms (841.5 ms) | 156 us (894 us) | 5464 us (30.6 ms) | 333.9 ms (2330.9 ms) | 9.9 s | 293 MB |
-| FalkorDB | 62.6 ms (1414.5 ms) | 3252 us (9966 us) | 14.7 ms (83.3 ms) | 379.4 ms (2687.8 ms) | 19.3 s | 294 MB |
-| PostgreSQL | 51.3 ms (1753.3 ms) | 674 us (2255 us) | 7469 us (59.4 ms) | 361.8 ms (2149.2 ms) | 1.9 s | - |
+| Cinderblock, in process | 61 us (1643 us) | 3.27 us (5.82 us) | 17 us (113 us) | 1184 us (9782 us) | 0.1 s | - |
+| Differential dataflow, in process | 5091 us (129.4 ms) | 345 us (1049 us) | 2468 us (11.1 ms) | 76.3 ms (537.5 ms) | 1.1 s | - |
+| Cinderblock | 402 us (10.9 ms) | 66 us (202 us) | 169 us (686 us) | 6107 us (42.0 ms) | 1.4 s | 73 MB |
+| Redis (script) | 22.0 ms (780.9 ms) | 141 us (583 us) | 5125 us (56.1 ms) | 324.3 ms (2135.5 ms) | 9.5 s | 293 MB |
+| FalkorDB | 55.9 ms (1250.4 ms) | 3009 us (9576 us) | 13.5 ms (82.5 ms) | 324.1 ms (2124.4 ms) | 18.6 s | 281 MB |
+| PostgreSQL | 55.5 ms (1760.0 ms) | 645 us (1944 us) | 7619 us (59.8 ms) | 358.4 ms (2182.4 ms) | 2.0 s | - |
 
 ## All of crates.io today
 
-6000268 items (5896988 valid), 21430163 bases, 53632395 inputs, 2075909 shared sets. Built in 5.4 s, 920 MB, 160 bytes per item.
+6000268 items (5896988 valid), 21430163 bases, 53632395 inputs, 2075909 shared sets. Built in 6.9 s, 1376 MB, 240 bytes per item.
 
-| Removed | Versions | Others that can no longer be built | All void items | Time |
+Of this, history: 392 MB
+
+| Removed in a dry run | Versions | Others that can no longer be built | All void items | Time |
 |---|---|---|---|---|
-| advisory RUSTSEC-2026-0548 | 119 | 93503 | 119325 | 10.7 ms |
-| advisory RUSTSEC-2026-0367 | 114 | 93438 | 119218 | 14.7 ms |
-| advisory RUSTSEC-2026-0368 | 114 | 93438 | 119218 | 10.8 ms |
-| advisory RUSTSEC-2026-0369 | 114 | 93438 | 119218 | 11.3 ms |
-| advisory RUSTSEC-2026-0429 | 114 | 93438 | 119218 | 11.2 ms |
-| package quote | 95 | 2759498 | 4002114 | 730.2 ms |
-| package proc-macro2 | 167 | 2758882 | 4003395 | 678.4 ms |
-| package syn | 348 | 2740318 | 3975616 | 452.6 ms |
-| package serde | 313 | 2362344 | 3392076 | 464.0 ms |
-| package itoa | 38 | 2229420 | 3128696 | 498.4 ms |
-| package unicode-ident | 27 | 2167594 | 3187927 | 405.6 ms |
-| package thiserror-impl | 97 | 2018640 | 2928315 | 288.0 ms |
-| package thiserror | 98 | 2018542 | 2928110 | 310.6 ms |
+| advisory RUSTSEC-2026-0548 | 119 | 93503 | 119325 | 26.8 ms |
+| advisory RUSTSEC-2026-0367 | 114 | 93438 | 119218 | 29.8 ms |
+| advisory RUSTSEC-2026-0368 | 114 | 93438 | 119218 | 27.7 ms |
+| advisory RUSTSEC-2026-0369 | 114 | 93438 | 119218 | 28.1 ms |
+| advisory RUSTSEC-2026-0429 | 114 | 93438 | 119218 | 26.5 ms |
+| package quote | 95 | 2759498 | 4002114 | 1299.4 ms |
+| package proc-macro2 | 167 | 2758882 | 4003395 | 1488.4 ms |
+| package syn | 348 | 2740318 | 3975616 | 1401.2 ms |
+| package serde | 313 | 2362344 | 3392076 | 1355.9 ms |
+| package itoa | 38 | 2229420 | 3128696 | 1113.7 ms |
+| package unicode-ident | 27 | 2167594 | 3187927 | 913.7 ms |
+| package thiserror-impl | 97 | 2018640 | 2928315 | 905.2 ms |
+| package thiserror | 98 | 2018542 | 2928110 | 1010.6 ms |
 
-985 of kind advisory: median 15.0 us, p99 19.7 ms, slowest 326.9 ms
+985 of kind advisory: median 39.1 us, p99 116.8 ms, slowest 908.1 ms
 
-177128 of kind package: median 2.4 us, p99 1.4 ms, slowest 730.2 ms
+177128 of kind package: median 5.5 us, p99 3.1 ms, slowest 1722.2 ms
+
+Removing package quote for real: 4002114 void items in 944.3 ms

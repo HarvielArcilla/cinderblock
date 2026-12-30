@@ -1,13 +1,15 @@
 # Cinderblock
 
 > [!WARNING]
-> **Work in progress.** Version 0.1.0 is a first engine and server. It has no authentication, replication,
-> snapshots or known deployments. File formats and commands will change.
+> **Work in progress.** Version 0.2.0 has no authentication, encryption or replication, and no
+> known deployments. File formats and commands will change.
 
 Cinderblock is a database that keeps track of what each item is based on. When something is removed or replaced,
-everything that has no basis left becomes void, and nothing else changes. It returns what is affected, and explains why.
+everything that has no basis left becomes void, and nothing else changes. It returns what is affected, explains why, and
+answers the same questions for any time in the past.
 
-It runs as a server that speaks the Redis protocol, or as an embedded Rust library without dependencies.
+It runs as a server with its own command line, or as an embedded Rust library without dependencies. The server
+speaks the Redis protocol (RESP2), so existing Redis clients for any language can talk to it. Redis itself is not needed.
 
 ## Terms
 
@@ -26,23 +28,27 @@ $ cargo build --release
 $ target/release/cinderblock --dir data
 ```
 
+In another terminal:
+
 ```console
-$ redis-cli -p 7500
+$ target/release/cinderblock cli
 > ADD scan-report
 > ADD vendor-advisory
 > ADD server-vulnerable BASED ON scan-report
 > ADD server-vulnerable BASED ON vendor-advisory
 > ADD patch-ticket BASED ON server-vulnerable
 > REMOVE scan-report
-1) "scan-report@1"
+scan-report@1
 > REMOVE vendor-advisory
-1) "vendor-advisory@1"
-2) "server-vulnerable@1"
-3) "patch-ticket@1"
+vendor-advisory@1
+server-vulnerable@1
+patch-ticket@1
 > WHY patch-ticket
-1) "patch-ticket@1 is void"
-2) "a basis of patch-ticket@1 fails: server-vulnerable@1 is void"
+patch-ticket@1 is void since 2026-12-30T14:20:07.512Z, as vendor-advisory@1 was removed
+a basis of patch-ticket@1 fails: server-vulnerable@1 is void
 ```
+
+(The replies to `ADD` are left out here.)
 
 ## Commands
 
@@ -52,54 +58,85 @@ $ redis-cli -p 7500
 | `EXPECT item ...` | How many are new. Creates items that do not exist yet, so that others can already be based on them. They are void until they are added |
 | `REMOVE item ... [DRY RUN] [COUNT]` | What became void, or only how many. A dry run changes nothing |
 | `RESTORE item ...` | What became valid |
-| `VALID item` | `1` or `0`; nil if there is no such item |
-| `GET item` | The content |
-| `WHY item` | A chain of bases down to the sources. For a void item, what each basis lacks |
+| `ERASE item` | What became void. Removes all versions for good. Key and content can no longer be read, and the next `COMPACT` deletes them from the disk |
+| `VALID item [AT time]` | `1` or `0`; nil if there is or was no such item |
+| `GET item [AT time]` | The content |
+| `WHY item [AT time]` | A chain of bases down to the sources. For a void item: since when, what caused it, and what each basis lacks |
+| `CHANGES item [SINCE time]` | What happened to it and when, with causes. At most 1,000 lines, the oldest first |
 | `USES item` | What is directly based on it |
+| `COMPACT [KEEP duration]` | `OK`. Shortens the log, see [History](#history) |
 | `INFO`, `PING` | |
 
-`item` is the current version, and `item@2` a certain one.
+`item` is the current version, or with `AT` the one that was current then. `item@2` is a certain version. Times look like
+`2026-12-30`, `2026-12-30T09:15:00Z` (always UTC) or `1798622100250` (milliseconds since 1970).
+
+## History
+
+```console
+> VALID report AT 2026-03-15
+1
+> WHY report AT 2026-03-15
+report@1 is based on audit@1
+audit@1 is a source
+> CHANGES report
+2026-01-01T09:00:00.000Z report@1 was based on audit@1
+2026-01-01T09:00:00.000Z report@1 became valid
+2026-05-11T16:30:00.000Z report@1 became void, as audit@1 was replaced
+```
+
+- Every change of validity is recorded with its time, in memory and through the log. Answers about the past are read from these
+  records. Nothing is replayed.
+- An answer for a time covers everything that was finished in that millisecond. A removal is never seen in part, however large.
+- History is about what the database was told, and when. If something is added late, it was not known before.
+- `COMPACT` writes a new, shorter log. Without a limit, all history stays. With `KEEP 90d`, or `--keep-history 90d` as the default of
+  the server, only the last 90 days do, and versions that were replaced and void before are deleted. Reads go on
+  meanwhile, and writes wait. The log is not compacted automatically.
 
 ## Correctness
 
-- The algorithm is proved in Lean ([`proofs/`](proofs/Cinderblock/Engine.lean), 59 theorems): after any update, with any loops,
+- The algorithm is proved in Lean ([`proofs/`](proofs/Cinderblock/Engine.lean), 68 theorems): after any update, with any loops,
   exactly the right items are valid. The proofs concern the algorithm. The Rust code is tested against it, not verified.
 - The Rust engine agrees with the proved program on 12,000 states ([`tests/lean.trace`](tests/lean.trace)), and with the definition on
   random graphs. After each of these updates, all stored counts are checked.
+- About 10,000 random states were asked for again later, with the same answers and explanations as at the time, also after a compaction.
 - A log that is cut at any byte opens in a state that existed. Changes that were confirmed survive a kill of the server.
 - In the benchmark, all answers were equal to those of differential dataflow, which computes them in an unrelated way.
 - There is no `unsafe` code.
 
 ## Performance
 
-Mean time to remove something and to get the list of all that became void, over the network, first of two runs. The second run
-was up to 22% slower for these. All times, including percentiles, are in [`bench/RESULTS.md`](bench/RESULTS.md).
+Mean time to remove something and to get the list of all that became void, over the network, first of two runs. In the second run, the times of
+Cinderblock differed by at most 8%. All times, including percentiles, are in [`bench/RESULTS.md`](bench/RESULTS.md).
 
 | Workload | Items that become void | Cinderblock | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|---|
-| AI agent memory (simulated) | fewer than 10 | **0.06 ms** | 0.43 ms | 19.5 ms | 3.0 ms |
-| | 10 to 999 | **0.29 ms** | 4.5 ms | 69 ms | 16 ms |
-| Data and ML lineage (simulated) | fewer than 10 | **0.11 ms** | 0.24 ms | 6.9 ms | 0.71 ms |
-| | 10 to 999 | **0.27 ms** | 4.6 ms | 19 ms | 8.5 ms |
-| | 1,000 or more | **2.6 ms** | 81 ms | 143 ms | 119 ms |
-| Rust packages (real data) | fewer than 10 | **0.06 ms** | 0.13 ms | 3.0 ms | 0.64 ms |
-| | 10 to 999 | **0.13 ms** | 4.8 ms | 14 ms | 7.2 ms |
-| | 1,000 or more | **5.1 ms** | 299 ms | 340 ms | 355 ms |
-
-Without the network, Cinderblock takes 1 to 5 us for the smallest and 0.6 to 0.8 ms for the largest removals. Differential dataflow
-takes 330 to 950 us and 24 to 78 ms.
+| AI agent memory (simulated) | fewer than 10 | **0.07 ms** | 0.46 ms | 20 ms | 2.9 ms |
+|  | 10 to 999 | **0.36 ms** | 4.8 ms | 68 ms | 17 ms |
+| Data and ML lineage (simulated) | fewer than 10 | **0.09 ms** | 0.27 ms | 7.0 ms | 0.65 ms |
+|  | 10 to 999 | **0.29 ms** | 4.9 ms | 18 ms | 8.2 ms |
+|  | 1,000 or more | **2.9 ms** | 82 ms | 135 ms | 118 ms |
+| Rust packages (real data) | fewer than 10 | **0.07 ms** | 0.14 ms | 3.3 ms | 0.70 ms |
+|  | 10 to 999 | **0.17 ms** | 4.9 ms | 15 ms | 7.9 ms |
+|  | 1,000 or more | **6.4 ms** | 308 ms | 385 ms | 419 ms |
 
 | Agent memory, one client | Cinderblock | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|
-| Is it valid? | 0.047 ms | 0.052 ms | 0.17 ms | 0.10 ms |
-| Add an item | **0.055 ms** | 0.12 ms | 6.2 ms | 0.58 ms |
-| Memory | **76 MB** | 226 MB | 195 MB | not measured |
+| Is it valid? | 0.048 ms | 0.049 ms | 0.17 ms | 0.10 ms |
+| Add an item | **0.057 ms** | 0.12 ms | 6.2 ms | 0.50 ms |
+| Memory | **84 MB** | 224 MB | 198 MB | not measured |
+
+Cinderblock records history in these measurements, and the others do not. Compared with version 0.1, which had none, this makes removals up to 15%
+slower over the network.
+
+**The past.** With 1 million items, `VALID ... AT` and `VALID` both take 0.05 ms, also for an item that has changed 1 million times. `WHY ... AT` takes
+0.08 ms for that item.
 
 **All of crates.io.** The graph of all 4.2 million versions of Rust packages on 2026-12-30 has 6 million items, 21 million bases and 54
-million inputs. In process, it was built in 5.2 s and takes 920 MB. A security advisory took 15 us in the median and 20 ms for the 99th percentile.
-Removing the package `quote`, on which 2.8 million other versions depend, took 0.66 s.
+million inputs. In process, it was built in 7.1 s and takes 1,376 MB, of which 392 MB are history. A dry run of a security advisory took 34 us in the
+median. Removing the package `quote`, on which 2.8 million other versions depend, took 0.7 to 0.9 s.
 
-**Restart.** 1 million items with 200 bytes each: added in 4.9 s, and loaded from the log in 1.4 s.
+**Compaction and restart.** For 1 million items with 200 bytes each, `COMPACT` took 3.2 s, during which no read waited longer than 6 ms. A start
+took 0.9 s.
 
 ### Method
 
@@ -128,13 +165,32 @@ $ DATA=/data ../run.sh
 
 ## Limitations
 
-- The graph has to fit in memory: about 160 bytes per item for the packages above, and 60 to 80 bytes more for the key and version. The
-  numbers in use allow about 2 billion items and 4 billion entries.
-- The log is never compacted, and is read in full at a start.
-- A removal that affects millions of items blocks all other commands for up to about a second.
+**What it cannot know**
+
+- Cinderblock knows only what it is told. If a basis is not recorded, or a wrong one is, the answers are wrong.
+- Any new content voids all that was based on the version before, even if only a typing error was corrected.
+
+**Features**
+
 - One basis cannot be taken away alone, only whole items.
-- There is no history yet, such as what was valid at a certain time.
-- One server only, without replication, authentication or encryption.
+- Several changes cannot be grouped into one, apart from removing several items at once.
+- There is no search, and no list of all items.
+- No authentication, encryption, replication or sharding.
+
+**Size and speed**
+
+- The graph and the history have to fit in memory, on one server. The history takes 12 bytes for each change of an item, so
+  a removal that voids 4 million items adds 48 MB.
+- At most about 850 million versions, and 4 billion recorded changes. When it is full, the database refuses changes.
+- Compaction needs memory for a second copy of the database, and writes wait for it: about 3 s for 1 million items.
+- A start reads the whole log.
+- A removal that affects millions of items blocks all other commands for up to about a second.
+- If an old item gets another basis on something newer, later removals can take more steps.
+
+**Evidence**
+
+- The Rust code is tested, not verified.
+- Two of the three workloads are simulated. There is no known use in production.
 
 ## License
 
