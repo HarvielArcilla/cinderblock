@@ -24,7 +24,7 @@ PGBIN=${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -1
 if [ "$(id -u)" = 0 ]; then as="runuser -u postgres --"; chown postgres "$tmp"; else as=env; fi
 
 # All servers save their changes about every second. FalkorDB does not save any.
-for w in ${WORKLOADS:-memory lineage crates}; do
+for w in ${WORKLOADS:-memory lineage crates clients}; do
   "$server" --dir "$tmp/cinderblock" --listen 127.0.0.1:7601 --sync everysec 2>>"$tmp/log" &
   pids+=($!)
   export CINDERBLOCK=127.0.0.1:7601 CINDERBLOCK_PID=$!
@@ -55,6 +55,7 @@ for w in ${WORKLOADS:-memory lineage crates}; do
 done
 if [ -n "${DATA:-}" ]; then
   "$bench" algorithms "$DATA"
+  "$bench" groups "$DATA"
   "$bench" registry "$DATA"
   "$server" --dir "$tmp/cinderblock" --listen 127.0.0.1:7601 --sync everysec 2>>"$tmp/log" &
   pids+=($!)

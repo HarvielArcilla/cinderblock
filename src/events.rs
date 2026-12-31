@@ -31,10 +31,16 @@ pub(crate) enum Kind {
     BornSource,
     /// A newer version took its place.
     Replaced,
+    /// It became valid at once, and got all bases in the same millisecond that have no event of their
+    /// own. Whoever asks for events gets `BornBasis`, and `Basis` for each other one.
+    Born,
 }
-const KINDS: [Kind; 11] = {
+const KINDS: [Kind; 12] = {
     use Kind::*;
-    [Basis, Source, Removed, Restored, Rose, Returned, Moved, Fell, BornBasis, BornSource, Replaced]
+    [
+        Basis, Source, Removed, Restored, Rose, Returned, Moved, Fell, BornBasis, BornSource,
+        Replaced, Born,
+    ]
 };
 
 /// An event and its time in one number, so that events sort by time.
@@ -54,12 +60,12 @@ impl Event {
     /// Whether this tells if the item is valid.
     pub fn is_flip(self) -> bool {
         use Kind::*;
-        matches!(self.kind(), Rose | Returned | Fell | BornBasis | BornSource)
+        matches!(self.kind(), Rose | Returned | Fell | BornBasis | BornSource | Born)
     }
     /// Whether the time of this is the item's place from then on.
     pub fn is_place(self) -> bool {
         use Kind::*;
-        matches!(self.kind(), Rose | Moved | BornBasis | BornSource)
+        matches!(self.kind(), Rose | Moved | BornBasis | BornSource | Born)
     }
     /// Whether this is about another basis.
     pub fn is_basis(self) -> bool {
@@ -128,7 +134,12 @@ impl Events {
     pub fn moment(&mut self, event: Event) -> u32 {
         match self.moments.last() {
             Some(&last) if last == event => self.moments.len() as u32 - 1,
-            _ => self.other_moment(event),
+            // Only bases share a time with others that are not next to each other.
+            _ if event.kind() == Kind::Basis => self.other_moment(event),
+            _ => {
+                self.moments.push(event);
+                self.moments.len() as u32 - 1
+            }
         }
     }
 

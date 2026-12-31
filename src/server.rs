@@ -6,7 +6,7 @@ use crate::db::{Command, Done, Task};
 use crate::graph::{Graph, SMALL};
 use crate::plan::{Host, Plan};
 use crate::protocol::{array, error, int, parse, text, NOTHING, OK};
-use crate::{time, Db, Error};
+use crate::{time, Change, Db, Error};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Range;
@@ -31,6 +31,8 @@ const TURN: Duration = Duration::from_micros(500);
 const NAMES: usize = 4096;
 /// How much may have changed since a plan was made for it to take effect at once.
 const TOUCHED: usize = 500;
+/// The most bytes of the changes that a client can collect for a group.
+const GROUP: usize = 1 << 30;
 /// The most lines of an explanation or a history.
 const LINES: usize = 1000;
 
@@ -278,6 +280,8 @@ fn client(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (mut input, mut start, mut end) = (vec![0; 1 << 16], 0, 0);
     let (mut args, mut out) = (Vec::new(), Vec::new());
+    // Between BEGIN and COMMIT, the changes so far.
+    let mut group: Option<Collected> = None;
     loop {
         // As many whole commands as there are.
         let mut commands: Vec<Vec<Range<usize>>> = Vec::new();
@@ -303,9 +307,15 @@ fn client(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
             let kind = |c: &[Range<usize>]| match &input[c[0].clone()].to_ascii_uppercase()[..] {
                 b"ADD" | b"EXPECT" | b"REMOVE" | b"RESTORE" | b"ERASE" => 1,
                 b"COMPACT" => 2,
+                b"BEGIN" | b"COMMIT" | b"ABORT" => 3,
                 _ => 0,
             };
             let this = kind(&commands[at]);
+            if this == 3 || group.is_some() && this != 0 {
+                collect(shared, &mut group, &input, &commands[at], &mut out);
+                at += 1;
+                continue;
+            }
             let run = commands[at..].iter().take_while(|c| kind(c) == this).count();
             let these = &commands[at..at + run];
             let mut ran = 0;
@@ -374,6 +384,100 @@ fn client(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
             0 => return Ok(()),
             n => end += n,
         }
+    }
+}
+
+/// The changes of a group that is not complete.
+#[derive(Default)]
+struct Collected {
+    input: Vec<u8>,
+    commands: Vec<Vec<Range<usize>>>,
+}
+
+/// Runs `BEGIN`, `COMMIT` and `ABORT`, and collects what comes between them.
+fn collect(
+    shared: &Arc<Shared>,
+    group: &mut Option<Collected>,
+    input: &[u8],
+    words: &[Range<usize>],
+    out: &mut Vec<u8>,
+) {
+    let name = input[words[0].clone()].to_ascii_uppercase();
+    match (&name[..], &mut *group, words.len()) {
+        (b"BEGIN", None, 1) => {
+            *group = Some(Collected::default());
+            out.extend(OK);
+        }
+        (b"ABORT", Some(_), 1) => {
+            *group = None;
+            out.extend(OK);
+        }
+        (b"COMMIT", Some(all), 1) => {
+            let all = std::mem::take(all);
+            *group = None;
+            commit(shared, &all, out);
+        }
+        (b"BEGIN", Some(_), 1) => error(out, "a group has begun already"),
+        (b"COMMIT" | b"ABORT", None, 1) => error(out, "no group has begun"),
+        (b"BEGIN" | b"COMMIT" | b"ABORT", ..) => error(out, "wrong arguments"),
+        (_, Some(all), _) => {
+            if all.input.len() > GROUP {
+                return error(out, "the group is too long");
+            }
+            let mut changes = Vec::new();
+            if !read_group(input, words, &mut changes) {
+                return error(out, "this cannot be part of a group");
+            }
+            let copy = |r: &Range<usize>| {
+                let from = all.input.len();
+                all.input.extend(&input[r.clone()]);
+                from..all.input.len()
+            };
+            all.commands.push(words.iter().map(copy).collect());
+            out.extend(b"+QUEUED\r\n");
+        }
+        (_, None, _) => unreachable!(),
+    }
+}
+
+/// Reads a change of a group. Returns `false` if it is wrong, or cannot be in a group.
+fn read_group<'a>(input: &'a [u8], command: &[Range<usize>], to: &mut Vec<Change<'a>>) -> bool {
+    if input[command[0].clone()].eq_ignore_ascii_case(b"EXPECT") {
+        let keys = words(input, command).unwrap_or_default();
+        to.extend(keys.iter().map(|k| Change::Expect(k)));
+        return !keys.is_empty();
+    }
+    to.push(match read_change(input, command) {
+        Some((Command::Add { key, value, inputs }, _)) => Change::Add { key, value, inputs },
+        Some((Command::Remove { items, dry: false }, false)) => Change::Remove(items),
+        Some((Command::Restore { items }, _)) => Change::Restore(items),
+        _ => return false,
+    });
+    true
+}
+
+/// Makes the changes of a group in one step. Others wait for all of it.
+fn commit(shared: &Arc<Shared>, all: &Collected, out: &mut Vec<u8>) {
+    let mut changes = Vec::with_capacity(all.commands.len());
+    for command in &all.commands {
+        read_group(&all.input, command, &mut changes);
+    }
+    let _writer = shared.writer.lock().unwrap();
+    shared.waiting.fetch_add(1, Relaxed);
+    let mut db = shared.db.write().unwrap();
+    shared.waiting.fetch_sub(1, Relaxed);
+    match db.make_group(&changes) {
+        Err(e) => refuse(Some(e), out),
+        Ok(done) => {
+            db.write().unwrap_or_else(|e| stop(e));
+            shared.wrote(&db);
+            array(out, 3);
+            [&done.items, &done.void, &done.valid].iter().for_each(|l| db.reply(out, l));
+        }
+    }
+    drop(db);
+    if shared.config.sync == Sync::Always {
+        shared.save();
     }
 }
 

@@ -3,7 +3,7 @@
 //! simpler would be slower or wrong with loops.
 use crate::resp::{Reply, Resp};
 use crate::state::State;
-use crate::world::World;
+use crate::world::{Group, World};
 use cinderblock::graph::Graph;
 use postgres::{Client, NoTls};
 use std::io::Write;
@@ -16,6 +16,13 @@ pub trait Store {
     fn remove(&mut self, xs: &[u32]) -> Vec<u32>;
     fn restore(&mut self, xs: &[u32]) -> Vec<u32>;
     fn valid(&mut self, x: u32) -> bool;
+    /// Many changes. Returns what changed, where an item can come up once for each time.
+    fn group(&mut self, g: &Group) -> Vec<u32> {
+        let mut all = self.remove(&g.take);
+        all.extend(self.restore(&g.back));
+        g.new.iter().for_each(|(x, inputs)| all.extend(self.add(*x, inputs)));
+        all
+    }
 }
 
 // ---------------------------------------------------------------- Cinderblock
@@ -28,9 +35,8 @@ impl Store for Embedded {
     }
     fn load(&mut self, w: &World) {
         (0..w.items).for_each(|_| _ = self.0.add_item().unwrap());
-        for (x, inputs) in &w.bases {
-            self.add(*x, inputs);
-        }
+        self.0.begin(now());
+        self.0.group(&[], &[], &w.bases).unwrap();
     }
     fn add(&mut self, x: u32, inputs: &[u32]) -> Vec<u32> {
         self.0.begin(now());
@@ -53,6 +59,12 @@ impl Store for Embedded {
     }
     fn valid(&mut self, x: u32) -> bool {
         self.0.is_valid(x)
+    }
+    fn group(&mut self, g: &Group) -> Vec<u32> {
+        self.0.begin(now());
+        let (mut all, more) = self.0.group(&g.take, &g.back, &g.new).unwrap();
+        all.extend(more);
+        all
     }
 }
 
@@ -124,12 +136,23 @@ pub struct Postgres(Client, postgres::Statement, Vec<postgres::Statement>);
 const SQL: &str = include_str!("postgres.sql");
 impl Postgres {
     pub fn new(address: &str) -> Self {
+        Client::connect(address, NoTls).unwrap().batch_execute(SQL).unwrap();
+        Postgres::attach(address)
+    }
+    /// Another client of a database that has been set up.
+    pub fn attach(address: &str) -> Self {
         let mut c = Client::connect(address, NoTls).unwrap();
-        c.batch_execute(SQL).unwrap();
         let valid = c.prepare("SELECT valid FROM items WHERE id = $1").unwrap();
         let calls = ["add_basis($1, $2)", "remove($1)", "restore($1)"];
         let calls = calls.iter().map(|f| c.prepare(&format!("SELECT {f}")).unwrap()).collect();
         Postgres(c, valid, calls)
+    }
+    /// How many items are downstream of some, with a recursive query. Not all of them become void.
+    pub fn downstream(&mut self, xs: &[u32]) -> usize {
+        let q = "WITH RECURSIVE d(id) AS (SELECT unnest($1::int[]) UNION SELECT b.item FROM d \
+                 JOIN inputs n ON n.item = d.id JOIN bases b ON b.id = n.basis) \
+                 SELECT count(*) FROM d";
+        self.0.query_one(q, &[&signed(xs)]).unwrap().get::<_, i64>(0) as usize
     }
     fn list(&mut self, call: usize, args: &[&(dyn postgres::types::ToSql + Sync)]) -> Vec<u32> {
         let r: Option<Vec<i32>> = self.0.query_one(&self.2[call], args).unwrap().get(0);
@@ -279,6 +302,18 @@ impl Falkor {
         }
         let rows = parts[1].array().iter();
         rows.map(|row| row.array().iter().map(Reply::int).collect()).collect()
+    }
+    /// The same as for PostgreSQL. `None` if it takes more than ten seconds.
+    pub fn downstream(&mut self, xs: &[u32]) -> Option<usize> {
+        let q = format!(
+            "CYPHER f={xs:?} UNWIND $f AS x MATCH (i:I {{id: x}})-[:IN|OF*0..]->(j:I) \
+             RETURN count(DISTINCT j)"
+        );
+        self.net.queue(&["GRAPH.QUERY", "g", &q, "TIMEOUT", "10000"]);
+        match self.net.one() {
+            Reply::Error(_) => None,
+            r => Some(r.array()[1].array()[0].array()[0].int() as usize),
+        }
     }
     fn ids(&mut self, f: &[u32], q: &str) -> Vec<u32> {
         let q = format!("UNWIND $f AS x {q}");

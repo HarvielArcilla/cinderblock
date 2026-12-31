@@ -50,6 +50,7 @@ END $$;
 CREATE OR REPLACE FUNCTION remove(xs int[]) RETURNS int[] LANGUAGE plpgsql AS $$
 DECLARE down int[] := '{}'; f int[]; up int[];
 BEGIN
+  PERFORM pg_advisory_xact_lock(1); -- One change at a time, as they touch each other.
   WITH r AS (UPDATE items SET removed = true WHERE id = ANY (xs) RETURNING id, valid)
     SELECT array_agg(id) INTO f FROM r WHERE valid;
   WHILE f IS NOT NULL LOOP
@@ -73,6 +74,7 @@ END $$;
 
 CREATE OR REPLACE FUNCTION restore(xs int[]) RETURNS int[] LANGUAGE plpgsql AS $$
 BEGIN
+  PERFORM pg_advisory_xact_lock(1); -- One change at a time, as they touch each other.
   UPDATE items SET removed = false WHERE id = ANY (xs);
   RETURN rise(xs);
 END $$;
@@ -80,6 +82,7 @@ END $$;
 CREATE OR REPLACE FUNCTION add_basis(x int, l int[]) RETURNS int[] LANGUAGE plpgsql AS $$
 DECLARE b int; m int; e bool;
 BEGIN
+  PERFORM pg_advisory_xact_lock(1); -- One change at a time, as they touch each other.
   INSERT INTO items (id) VALUES (x) ON CONFLICT DO NOTHING;
   IF l = '{}' THEN
     UPDATE items SET source = true, early = early + 1 WHERE id = x AND NOT source;

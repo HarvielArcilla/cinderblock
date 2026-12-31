@@ -139,6 +139,56 @@ fn agrees_with_the_definition() {
     }
 }
 
+/// Groups of changes do the same as the definition says, however they are linked, and also when places
+/// get new numbers. Lean: `group_is_exact`, `only_order_matters`.
+#[test]
+fn groups_agree_with_the_definition() {
+    for seed in 1..400u64 {
+        let mut r = Random(seed * 131);
+        let n = 4 + seed as usize % 60;
+        let mut g = Graph::default();
+        g.much = [1, 5, 1000][seed as usize % 3];
+        g.small = if seed % 5 == 0 { 50 } else { u64::MAX };
+        let (mut sources, mut removed) = (vec![false; n], vec![false; n]);
+        let mut bases: Vec<(u32, Vec<u32>)> = Vec::new();
+        (0..n).for_each(|_| _ = g.add_item().unwrap());
+        let mut before = vec![false; n];
+        for step in 0..60 {
+            if r.below(9) == 0 {
+                g.skip_places();
+            }
+            g.begin(step);
+            let some = |r: &mut Random, most: usize| -> Vec<u32> {
+                (0..r.below(most)).map(|_| r.below(n) as u32).collect()
+            };
+            let (take, back) = (some(&mut r, 5), some(&mut r, 7));
+            let most = if step == 0 { 3 * n } else { 6 };
+            let new: Vec<(u32, Vec<u32>)> =
+                (0..r.below(most)).map(|_| (r.below(n) as u32, some(&mut r, 5))).collect();
+            take.iter().for_each(|&x| removed[x as usize] = true);
+            back.iter().for_each(|&x| removed[x as usize] = false);
+            for (x, inputs) in &new {
+                match inputs.is_empty() {
+                    true => sources[*x as usize] = true,
+                    false => bases.push((*x, inputs.clone())),
+                }
+            }
+            let (mut void, mut valid) = g.group(&take, &back, &new).unwrap();
+            let now = truth(&sources, &removed, &bases);
+            let changed = |to: bool| -> Vec<u32> {
+                (0..n as u32)
+                    .filter(|&x| now[x as usize] == to && before[x as usize] != to)
+                    .collect()
+            };
+            void.sort_unstable();
+            valid.sort_unstable();
+            assert_eq!((void, valid), (changed(false), changed(true)), "seed {seed}, {step}");
+            g.check();
+            before = now;
+        }
+    }
+}
+
 /// Lean: `no_wasted_work`, `sink_cost`.
 #[test]
 fn removal_only_follows_what_is_lost() {

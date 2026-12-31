@@ -37,6 +37,12 @@ fn class(len: u32) -> Option<usize> {
     }
 }
 
+/// The class of the smallest places that a list of this length, more than one, fits into.
+fn fits(len: u32) -> usize {
+    let low = 2 * ((len as usize).ilog2() as usize - 1);
+    (low..).find(|&c| size(c) >= len as usize).unwrap()
+}
+
 /// Each list is in a place with some room to spare, and moves when that is used up. The old place
 /// is given to another list.
 struct Free([Vec<u32>; 64]);
@@ -107,6 +113,35 @@ impl Lists {
         list.len += 1;
     }
 
+    /// Makes a list longer by `more` numbers at once, which are to be [`put`](Self::put) there.
+    /// Returns where the first of them is.
+    pub fn extend(&mut self, list: &mut List, more: usize) -> usize {
+        let (old, len) = (*list, list.len() + more);
+        list.len = len as u32;
+        if len < 2 || old.len > 1 && fits(old.len) == fits(list.len) {
+            return old.len();
+        }
+        list.at = self.room(fits(list.len));
+        match old.len {
+            0 => {}
+            1 => self.pool[list.at as usize] = old.at,
+            n => {
+                let from = old.at as usize;
+                self.pool.copy_within(from..from + n as usize, list.at as usize);
+                self.free.0[fits(n)].push(old.at);
+            }
+        }
+        old.len()
+    }
+
+    /// Writes the number at `i`.
+    pub fn put(&mut self, list: &mut List, i: usize, value: u32) {
+        match list.len {
+            1 => list.at = value,
+            _ => self.pool[list.at as usize + i] = value,
+        }
+    }
+
     /// Drops the last number.
     pub fn pop(&mut self, list: &mut List) {
         list.len -= 1;
@@ -146,7 +181,13 @@ mod tests {
         for i in 0..60_000 {
             r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             let k = (r >> 33) as usize % 50 * ((r >> 50) as usize % 50) / 50;
-            if r >> 60 == 0 && !plain[k].is_empty() {
+            if r >> 58 == 1 && lists.len() < 1 << 20 {
+                let more = (r >> 40) as usize % 9;
+                let from = lists.extend(&mut all[k], more);
+                assert_eq!(from, plain[k].len());
+                (from..from + more).for_each(|j| lists.put(&mut all[k], j, i + j as u32));
+                plain[k].extend((from..from + more).map(|j| i + j as u32));
+            } else if r >> 60 == 1 && !plain[k].is_empty() {
                 lists.pop(&mut all[k]);
                 plain[k].pop();
             } else {

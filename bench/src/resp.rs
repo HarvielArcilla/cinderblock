@@ -69,6 +69,12 @@ impl Resp {
             }
         }
     }
+    /// The reply to the one command that is queued, which can be an error.
+    pub fn one(&mut self) -> Reply {
+        self.waiting = 0;
+        self.send();
+        self.reply()
+    }
     pub fn ask<S: AsRef<[u8]>>(&mut self, words: &[S]) -> Reply {
         self.queue(words);
         self.waiting = 0;

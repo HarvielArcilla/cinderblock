@@ -29,7 +29,7 @@ pub mod server;
 mod table;
 mod time;
 
-pub use db::{Added, Db, Error};
+pub use db::{Added, Change, Db, Error, Grouped};
 
 /// Reads a length of time such as `90d`, `12h`, `30m` or `45s`, in milliseconds.
 pub fn duration(text: &str) -> Option<u64> {

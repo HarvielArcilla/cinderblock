@@ -35,6 +35,17 @@ fn read(input: &mut impl BufRead) -> io::Result<Reply> {
     })
 }
 
+fn changed(void: &[Reply], valid: &[Reply], out: &mut impl Write) -> io::Result<()> {
+    for (what, list) in [("void", void), ("valid", valid)] {
+        for r in list {
+            if let Reply::Line(t) = r {
+                writeln!(out, "  now {what}: {t}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn show(reply: &Reply, out: &mut impl Write) -> io::Result<()> {
     match reply {
         Reply::Line(t) | Reply::Number(t) => writeln!(out, "{}", t.trim_end()),
@@ -45,14 +56,12 @@ fn show(reply: &Reply, out: &mut impl Write) -> io::Result<()> {
             // The reply to ADD.
             [Reply::Line(item), Reply::List(void), Reply::List(valid)] => {
                 writeln!(out, "{item}")?;
-                for (what, list) in [("void", void), ("valid", valid)] {
-                    for r in list {
-                        if let Reply::Line(t) = r {
-                            writeln!(out, "  now {what}: {t}")?;
-                        }
-                    }
-                }
-                Ok(())
+                changed(void, valid, out)
+            }
+            // The reply to COMMIT.
+            [Reply::List(items), Reply::List(void), Reply::List(valid)] => {
+                items.iter().try_for_each(|r| show(r, out))?;
+                changed(void, valid, out)
             }
             all => all.iter().try_for_each(|r| show(r, out)),
         },

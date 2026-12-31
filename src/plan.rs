@@ -8,6 +8,7 @@
 //! The graph is not locked for a whole plan, but only for a few items at a time. See [`Host`].
 
 use crate::graph::{Graph, Item, Outcome, Request, SET, SOURCE};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -169,7 +170,7 @@ impl Arrays {
     #[inline(always)]
     fn valid(&self, x: u32, item: &Item) -> bool {
         match self.word(x) & KIND {
-            0 => item.valid,
+            0 => item.valid(),
             DOWN => false,
             _ => true,
         }
@@ -179,7 +180,7 @@ impl Arrays {
     fn place(&self, x: u32, item: &Item) -> u64 {
         match self.items.get(x) {
             Some(c) if c.word.load(Acquire) & KIND == NEW => LATER + c.when.load(Acquire) as u64,
-            _ => item.place,
+            _ => item.place(),
         }
     }
 
@@ -359,8 +360,8 @@ impl Job {
         if !a.valid(y, &item) {
             if self.kind == Kind::Gain && !self.is_removed(y, &item) {
                 let Cell { word, lost, .. } = a.items.at(y);
-                let first = match place < item.place {
-                    true => lost.fetch_sub(1, AcqRel) == item.early,
+                let first = match place < item.place() {
+                    true => lost.fetch_sub(1, AcqRel) == item.early(),
                     false => word.fetch_or(LATE, AcqRel) & LATE == 0,
                 };
                 if first {
@@ -374,7 +375,7 @@ impl Job {
         let old = match (self.kind, early) {
             (Kind::Fall, true) => {
                 let old = lost.fetch_add(1, AcqRel);
-                if old.wrapping_add(1) == item.early {
+                if old.wrapping_add(1) == item.early() {
                     a.fall(y, &item, self.now + 1, found);
                 }
                 old
@@ -389,7 +390,7 @@ impl Job {
     }
 
     fn is_removed(&self, x: u32, item: &Item) -> bool {
-        self.removed.contains(&x) || item.removed && !self.back.contains(&x)
+        self.removed.contains(&x) || item.removed() && !self.back.contains(&x)
     }
 
     fn look(&self, g: &Graph, x: u32, found: &mut Found) {
@@ -401,23 +402,23 @@ impl Job {
         {
             return;
         }
-        let brief = if item.valid { BRIEF } else { 0 };
+        let brief = if item.valid() { BRIEF } else { 0 };
         let cell = a.items.at(x);
         let lost = cell.lost.load(Acquire);
-        if lost != item.early {
+        if lost != item.early() {
             // It has got back an early basis. Lean: `count_is_kept_on_return`.
-            let late = if item.late { LATE } else { cell.word.load(Acquire) & LATE };
+            let late = if item.late() { LATE } else { cell.word.load(Acquire) & LATE };
             found.round.push((x, SAME | late | brief, lost));
             return;
         }
-        let (holding, early) = a.count(g, x, item.place, self.new, found);
+        let (holding, early) = a.count(g, x, item.place(), self.new, found);
         if holding > 0 {
             // Its old place if it has an early basis there, otherwise a new one.
-            let new = item.place == 0 || early == 0;
+            let new = item.place() == 0 || early == 0;
             let early = if new { holding } else { early };
             let late = if holding == early { 0 } else { LATE };
             let word = if new { NEW } else { SAME } | late | brief;
-            found.round.push((x, word, item.early.wrapping_sub(early)));
+            found.round.push((x, word, item.early().wrapping_sub(early)));
         }
     }
 }
@@ -434,7 +435,7 @@ impl Arrays {
     ) -> (u32, u32) {
         let bases = g.then_bases(x);
         found.steps += bases.len() as u64;
-        let source = g.then_item(x).source as u32;
+        let source = g.then_item(x).source() as u32;
         let (mut holding, mut early) = (source, source);
         let new = new.filter(|n| n.0 == x).map(|n| n.1);
         for b in bases.iter().copied().chain(new) {
@@ -451,11 +452,11 @@ impl Arrays {
         // One that is only valid in the plan is void as before.
         let cell = self.items.at(y);
         let when = cell.when.swap(now, AcqRel);
-        let old = cell.word.swap(if item.valid { DOWN } else { 0 }, AcqRel);
+        let old = cell.word.swap(if item.valid() { DOWN } else { 0 }, AcqRel);
         if old & KIND == NEW {
             found.were.push((y, LATER + when as u64));
         }
-        if item.late || old & LATE != 0 {
+        if item.late() || old & LATE != 0 {
             found.late.push(y);
         }
         found.next.push(y);
@@ -543,6 +544,8 @@ pub(crate) struct Plan {
     pub request: Request<'static>,
     /// When the plan began, once it has taken effect.
     pub start: u64,
+    /// The first place that it gives.
+    pub start_place: u64,
     /// The time from there on. Items that become void in the same round do so at the same time.
     /// Those that get a new place get a time each.
     pub now: u32,
@@ -570,7 +573,7 @@ struct Site<'a, H> {
 /// Whether an item already has a basis.
 fn known(g: &Graph, x: u32, basis: u32) -> bool {
     match basis {
-        SOURCE => g.then_item(x).source,
+        SOURCE => g.then_item(x).source(),
         _ => g.then_bases(x).contains(&basis),
     }
 }
@@ -582,18 +585,21 @@ impl Plan {
         let mut arrays = Arrays::default();
         arrays.items.grow(items);
         arrays.sets.grow(sets);
-        let mut request = Request {
+        assert!(request.new.len() <= 1, "a plan can only have one new basis");
+        let new = request.new.iter().copied().filter(|&(x, b)| !host.read(|g| known(g, x, b)));
+        let request = Request {
             take: request.take.to_vec().into(),
             back: request.back.to_vec().into(),
-            ..*request
+            new: new.collect::<Vec<_>>().into(),
+            replaced: request.replaced,
         };
-        request.new = request.new.filter(|&(x, b)| !host.read(|g| known(g, x, b)));
         Plan {
             removed: Arc::new(request.take.iter().copied().collect()),
             back: Arc::new(request.back.iter().copied().collect()),
             were: Arc::default(),
             request,
             start: 0,
+            start_place: 0,
             now: 0,
             looks: 0,
             repaired: false,
@@ -606,6 +612,10 @@ impl Plan {
         }
     }
 
+    fn new_basis(&self) -> Option<(u32, u32)> {
+        self.request.new.first().copied()
+    }
+
     /// Makes the plan, on so many cores.
     pub fn run<H: Host>(&mut self, host: &H, threads: usize) {
         let team = Team { slot: Mutex::default(), wake: Condvar::new(), done: Condvar::new() };
@@ -615,7 +625,7 @@ impl Plan {
                 scope.spawn(|| team.wait(host));
             }
             let site = Site { host, team: (threads > 1).then_some((&team, threads - 1)) };
-            let look = self.request.back.iter().copied().chain(self.request.new.map(|n| n.0));
+            let look = self.request.back.iter().copied().chain(self.new_basis().map(|n| n.0));
             self.settle(&site, self.request.take.to_vec(), look.collect());
         });
     }
@@ -647,13 +657,13 @@ impl Plan {
         loop {
             self.rise(site, std::mem::take(&mut look));
             // The new basis is not in the lists of its inputs, so nothing leads from them to it.
-            let Some((x, _)) = self.request.new else { return };
+            let Some((x, _)) = self.new_basis() else { return };
             let again = site.host.read(|g| {
                 let item = g.then_item(x);
                 let mut found = Found::default();
                 if !self.arrays.valid(x, &item) {
-                    let count = self.arrays.count(g, x, 0, self.request.new, &mut found);
-                    let removed = item.removed && !self.back.contains(&x);
+                    let count = self.arrays.count(g, x, 0, self.new_basis(), &mut found);
+                    let removed = item.removed() && !self.back.contains(&x);
                     return count.0 > 0 && !removed;
                 }
                 self.recount(g, x, &item, &mut found);
@@ -710,7 +720,7 @@ impl Plan {
                 arrays: std::mem::take(&mut self.arrays),
                 now: self.now,
                 looks: self.looks,
-                new: self.request.new,
+                new: self.new_basis(),
                 removed: self.removed.clone(),
                 back: self.back.clone(),
                 were: self.were.clone(),
@@ -773,9 +783,9 @@ impl Plan {
     /// Counts early bases from scratch. Returns how many there are.
     fn recount(&self, g: &Graph, x: u32, item: &Item, found: &mut Found) -> u32 {
         let place = self.arrays.place(x, item);
-        let (holding, early) = self.arrays.count(g, x, place, self.request.new, found);
+        let (holding, early) = self.arrays.count(g, x, place, self.new_basis(), found);
         let cell = self.arrays.items.at(x);
-        cell.lost.store(item.early.wrapping_sub(early), Release);
+        cell.lost.store(item.early().wrapping_sub(early), Release);
         if holding != early {
             cell.word.fetch_or(LATE, AcqRel);
         }
@@ -790,15 +800,15 @@ impl Plan {
         let (items, sets) = host.read(|g| g.then_len());
         self.arrays.items.grow(items);
         self.arrays.sets.grow(sets);
-        if let Some((x, basis)) = self.request.new {
+        if let Some((x, basis)) = self.new_basis() {
             if host.read(|g| known(g, x, basis)) {
-                self.request.new = None;
+                self.request.new = Cow::default();
             }
         }
         let new_items = old.len.0 as u32..items as u32;
         let changed: Vec<u32> = old.items.keys().copied().chain(new_items).collect();
         let mut look_at: HashSet<u32> = changed.iter().copied().collect();
-        look_at.extend(self.request.new.map(|n| n.0));
+        look_at.extend(self.new_basis().map(|n| n.0));
         // What the plan says about items that have changed.
         let mut moved = Vec::new();
         for part in changed.chunks(GRAIN) {
@@ -809,13 +819,13 @@ impl Plan {
                     let a = &self.arrays;
                     let was = (a.valid(x, &before), a.place(x, &before));
                     let raised = matches!(a.word(x) & KIND, SAME | NEW);
-                    if !now.valid || raised && !before.valid {
+                    if !now.valid() || raised && !before.valid() {
                         a.items.at(x).word.store(0, Release);
                         a.items.at(x).lost.store(0, Release);
                     }
                     let is = (a.valid(x, &now), a.place(x, &now));
-                    self.more += is.0 as i64 - now.valid as i64;
-                    self.more -= was.0 as i64 - before.valid as i64;
+                    self.more += is.0 as i64 - now.valid() as i64;
+                    self.more -= was.0 as i64 - before.valid() as i64;
                     if was != is {
                         moved.push(x);
                     }
@@ -863,7 +873,7 @@ impl Plan {
                     if !self.arrays.valid(x, &item) {
                         // It counts no early bases until all of them are looked at.
                         let cell = self.arrays.items.at(x);
-                        cell.lost.store(item.early, Release);
+                        cell.lost.store(item.early(), Release);
                         cell.word.fetch_and(!LATE, AcqRel);
                         look.push(x);
                     } else if self.removed.contains(&x)
@@ -919,15 +929,16 @@ impl Plan {
         if w & DONE != 0 || w | lost == 0 {
             return None;
         }
-        let time = self.start + cell.when.load(Acquire) as u64;
-        let early = item.early.wrapping_sub(lost);
+        let when = cell.when.load(Acquire) as u64;
+        let time = self.start + when;
+        let early = item.early().wrapping_sub(lost);
         // One that became valid was looked at as a whole.
-        let late = w & LATE != 0 || w & KIND == 0 && item.late;
+        let late = w & LATE != 0 || w & KIND == 0 && item.late();
         Some(match w & KIND {
-            0 => (Item { early, late, ..item }, false, 0),
-            DOWN => (Item { valid: false, early: 0, ..item }, false, time),
-            SAME => (Item { valid: true, early, late, ..item }, true, time),
-            _ => (Item { valid: true, early, late, place: time, ..item }, true, time),
+            0 => (item.with(item.valid(), item.place(), early, late), false, 0),
+            DOWN => (item.with(false, item.place(), 0, item.late()), false, time),
+            SAME => (item.with(true, item.place(), early, late), true, time),
+            _ => (item.with(true, self.start_place + when, early, late), true, time),
         })
     }
 
@@ -942,7 +953,7 @@ impl Plan {
         if top == u32::MAX || top | gone == 0 {
             return None;
         }
-        let place = if top == 0 { place } else { self.start + top as u64 - 1 };
+        let place = if top == 0 { place } else { self.start_place + top as u64 - 1 };
         Some((missing.wrapping_add(gone), place))
     }
 
@@ -982,7 +993,7 @@ mod tests {
                     true => SOURCE,
                     false => g.basis(x, &mut inputs).unwrap(),
                 };
-                Request { new: Some((x, new)), back: vec![x].into(), ..Request::default() }
+                Request { new: vec![(x, new)].into(), back: vec![x].into(), ..Request::default() }
             }
             5..9 => Request { take: some(r, 3).into(), ..Request::default() },
             _ => Request { back: some(r, 6).into(), ..Request::default() },

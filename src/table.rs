@@ -29,6 +29,22 @@ impl Table {
         self.0[(hash % PARTS) as usize].get(hash, is)
     }
 
+    /// Makes room for more items at once.
+    pub fn reserve(&mut self, more: usize) {
+        for part in &mut self.0 {
+            let slots = (part.len + more / PARTS as usize) * 3 / 2;
+            if slots > part.slots.len() {
+                part.resize(slots);
+            }
+        }
+    }
+
+    /// Hashes in the order of this are in the order of the table.
+    pub fn order(hash: u32) -> u32 {
+        const { assert!(PARTS == 256) };
+        hash.rotate_right(8)
+    }
+
     /// Adds an item that is not there yet.
     pub fn insert(&mut self, hash: u32, id: u32) {
         self.0[(hash % PARTS) as usize].insert(hash, id);

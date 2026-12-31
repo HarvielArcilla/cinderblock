@@ -1,16 +1,18 @@
 //! Differential dataflow, which keeps the result of a query up to date. Here, the query is
 //! the definition: what follows from the sources.
 use crate::stores::Store;
-use crate::world::World;
+use crate::world::{Group, World};
 use differential_dataflow::input::{Input, InputSession};
 use differential_dataflow::operators::iterate::Iterate;
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use timely::dataflow::operators::probe::Handle;
 use timely::worker::Worker;
 
 type Session<D> = InputSession<u64, D, isize>;
+/// What all workers found.
+pub type Changes = Arc<Mutex<Vec<(u32, isize)>>>;
+
 pub struct Dataflow<'a> {
     worker: &'a mut Worker,
     sources: Session<u32>,
@@ -19,7 +21,7 @@ pub struct Dataflow<'a> {
     /// Input, and the basis with its number of inputs.
     inputs: Session<(u32, (u32, u32))>,
     probe: Handle<u64>,
-    changes: Rc<RefCell<Vec<(u32, isize)>>>,
+    changes: Changes,
     now: u64,
     /// What to take away if an item is removed.
     of: HashMap<u32, (bool, Vec<u32>, bool)>,
@@ -29,7 +31,20 @@ pub struct Dataflow<'a> {
 
 impl<'a> Dataflow<'a> {
     pub fn new(worker: &'a mut Worker) -> Self {
-        let changes = Rc::new(RefCell::new(Vec::new()));
+        Dataflow::with(worker, Changes::default())
+    }
+
+    /// Works for the first worker until that is done.
+    pub fn help(worker: &'a mut Worker, changes: Changes) {
+        let Dataflow { worker, sources, bases, inputs, probe, .. } =
+            Dataflow::with(worker, changes);
+        drop((sources, bases, inputs));
+        while !probe.done() {
+            worker.step_or_park(None);
+        }
+    }
+
+    pub fn with(worker: &'a mut Worker, changes: Changes) -> Self {
         let probe = Handle::new();
         let seen = changes.clone();
         let (sources, bases, inputs) = worker.dataflow::<u64, _, _>(|scope| {
@@ -49,7 +64,7 @@ impl<'a> Dataflow<'a> {
                         .distinct()
                 })
                 .consolidate()
-                .inspect(move |(x, _, d)| seen.borrow_mut().push((*x, *d)))
+                .inspect(move |(x, _, d)| seen.lock().unwrap().push((*x, *d)))
                 .probe_with(&probe);
             (a, b, c)
         });
@@ -87,7 +102,7 @@ impl<'a> Dataflow<'a> {
             self.worker.step();
         }
         let mut sum: HashMap<u32, isize> = HashMap::new();
-        self.changes.borrow_mut().drain(..).for_each(|(x, d)| *sum.entry(x).or_default() += d);
+        self.changes.lock().unwrap().drain(..).for_each(|(x, d)| *sum.entry(x).or_default() += d);
         sum.retain(|_, d| *d != 0);
         for (&x, &d) in &sum {
             if d > 0 {
@@ -99,7 +114,7 @@ impl<'a> Dataflow<'a> {
         sum.into_keys().collect()
     }
 
-    fn switch(&mut self, xs: &[u32], removed: bool) -> Vec<u32> {
+    fn switch(&mut self, xs: &[u32], removed: bool) {
         for &x in xs {
             let entry = self.of.entry(x).or_default();
             if entry.2 == removed {
@@ -112,7 +127,6 @@ impl<'a> Dataflow<'a> {
             }
             entry.1.iter().for_each(|&b| self.bases.update((b, x), d));
         }
-        self.run()
     }
 }
 
@@ -129,10 +143,18 @@ impl Store for Dataflow<'_> {
         self.run()
     }
     fn remove(&mut self, xs: &[u32]) -> Vec<u32> {
-        self.switch(xs, true)
+        self.switch(xs, true);
+        self.run()
     }
     fn restore(&mut self, xs: &[u32]) -> Vec<u32> {
-        self.switch(xs, false)
+        self.switch(xs, false);
+        self.run()
+    }
+    fn group(&mut self, g: &Group) -> Vec<u32> {
+        self.switch(&g.take, true);
+        self.switch(&g.back, false);
+        g.new.iter().for_each(|(x, inputs)| self.put(*x, inputs));
+        self.run()
     }
     fn valid(&mut self, x: u32) -> bool {
         self.valid.contains(&x)

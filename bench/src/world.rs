@@ -8,6 +8,42 @@ pub enum Op {
     Restore(Vec<u32>),
     Valid(u32),
 }
+/// Changes that are made at once.
+pub struct Group {
+    pub take: Vec<u32>,
+    pub back: Vec<u32>,
+    pub new: Vec<(u32, Vec<u32>)>,
+}
+
+impl World {
+    /// Groups of so many changes: a quarter removals, a quarter restores of what the group before has
+    /// removed, and half new bases.
+    pub fn groups(&self, count: usize, size: usize) -> Vec<Group> {
+        let mut r = Random(size as u64);
+        let mut last = Vec::new();
+        let group = |_| {
+            let some = |r: &mut Random, n: usize| -> Vec<u32> {
+                (0..n).map(|_| r.below(self.items) as u32).collect()
+            };
+            let mut take = some(&mut r, size.div_ceil(4));
+            take.sort();
+            take.dedup();
+            take.retain(|x| !last.contains(x));
+            let back = std::mem::replace(&mut last, take.clone());
+            let new = (0..size / 2).map(|_| {
+                let x = r.below(self.items) as u32;
+                let k = r.range((1, 3));
+                let mut inputs = some(&mut r, k);
+                inputs.sort();
+                inputs.dedup();
+                (x, inputs)
+            });
+            Group { take, back, new: new.collect() }
+        };
+        (0..count).map(group).collect()
+    }
+}
+
 pub struct World {
     pub name: &'static str,
     /// Items that exist at the start. More can come with `Op::Add`.
@@ -33,7 +69,7 @@ impl Random {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
     /// From `a` to `b`, both included.
-    fn range(&mut self, (a, b): (usize, usize)) -> usize {
+    pub fn range(&mut self, (a, b): (usize, usize)) -> usize {
         a + self.below(b - a + 1)
     }
 }

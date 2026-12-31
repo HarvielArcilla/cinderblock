@@ -7,7 +7,7 @@ use crate::log::Log;
 use crate::protocol::{array, digits};
 use crate::table::Table;
 use crate::time;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::{fmt, io};
@@ -23,8 +23,10 @@ pub enum Error {
     BasedOnReplaced(String),
     /// A replaced version cannot be brought back or get another basis.
     Replaced(String),
-    /// Content is longer than 1 MiB.
+    /// Content is longer than 1 MiB, or a group longer than 1 GiB.
     TooLong,
+    /// A group gives an item new content twice.
+    Twice(String),
     /// There are too many items or entries.
     Full,
     /// The past is only known from this time on, in milliseconds since 1970.
@@ -41,7 +43,8 @@ impl fmt::Display for Error {
             Error::BadKey(k) => write!(f, "keys have 1 to 1024 bytes and no @: {k:?}"),
             Error::BasedOnReplaced(k) => write!(f, "{k} would be based on what it replaces"),
             Error::Replaced(k) => write!(f, "{k} has been replaced by a newer version"),
-            Error::TooLong => write!(f, "content can have at most 1 MiB"),
+            Error::TooLong => write!(f, "content can have at most 1 MiB, and a group 1 GiB"),
+            Error::Twice(k) => write!(f, "a group can give {k} new content only once"),
             Error::Full => write!(f, "the database is full"),
             Error::Forgotten(ms) => {
                 write!(f, "history is only kept from {} on", time::format(*ms))
@@ -99,6 +102,83 @@ pub struct Added {
     pub valid: Vec<String>,
 }
 
+/// One of the changes of a [`group`](Db::group). See the methods of [`Db`] with the same names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change<'a> {
+    /// Adds an item, or another basis for it.
+    Add {
+        /// The key of the item.
+        key: &'a str,
+        /// Its content, if that is new.
+        value: Option<&'a [u8]>,
+        /// What it is based on. A source has none.
+        inputs: Vec<&'a str>,
+    },
+    /// Creates an item that has no basis yet.
+    Expect(&'a str),
+    /// Removes items.
+    Remove(Vec<&'a str>),
+    /// Takes back the removal of items.
+    Restore(Vec<&'a str>),
+}
+
+/// What a [`group`](Db::group) did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Grouped {
+    /// The version that each added item now has, in the order of the additions.
+    pub items: Vec<String>,
+    /// What became void.
+    pub void: Vec<String>,
+    /// What became valid.
+    pub valid: Vec<String>,
+}
+
+/// The same as [`Change`], with items as numbers.
+enum Step<'a> {
+    Add {
+        key: &'a [u8],
+        content: Content,
+        inputs: Vec<u32>,
+        value: &'a [u8],
+        /// Where the content is in the log.
+        at: u64,
+    },
+    Expect(&'a [u8]),
+    Remove(Vec<u32>),
+    Restore(Vec<u32>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fate {
+    Removed,
+    Replaced,
+    Restored,
+}
+
+/// A group that is being put together. Its new versions exist already, but nothing has happened to
+/// them.
+struct Group<'a> {
+    /// How many versions, keys and bytes of names there were before.
+    before: (usize, usize, usize),
+    /// Versions that were filled, as they were.
+    filled: Vec<(u32, Version)>,
+    /// New content.
+    given: HashMap<u32, &'a [u8]>,
+    /// What happens to items in the end, and these in order.
+    fates: HashMap<u32, Fate>,
+    order: Vec<u32>,
+    new: Vec<(u32, Vec<u32>)>,
+    items: Vec<u32>,
+}
+
+/// What a group did, with items as numbers.
+#[derive(Default)]
+pub(crate) struct DoneGroup {
+    pub items: Vec<u32>,
+    pub void: Vec<u32>,
+    pub valid: Vec<u32>,
+}
+
 /// A database. Dropping it loses nothing that [`sync`](Self::sync) has saved.
 ///
 /// Times are in milliseconds since 1970. Methods that take `Option<u64>` as a time answer for
@@ -128,6 +208,8 @@ mod entry {
     pub const RESTORE: u8 = 3;
     pub const EXPECT: u8 = 4;
     pub const ERASE: u8 = 5;
+    /// Several of the first four in one.
+    pub const GROUP: u8 = 6;
     pub const KEY: u8 = 16;
     pub const VERSION: u8 = 17;
     pub const SET: u8 = 18;
@@ -288,7 +370,8 @@ impl Db {
         self.fixed.unwrap_or_else(time::now).max(Graph::ms(self.graph.clock()))
     }
 
-    fn replay(&mut self, at: u64, bytes: &[u8]) -> Result<(), String> {
+    fn replay<'a>(&mut self, at: u64, bytes: &'a [u8]) -> Result<(), String> {
+        let all = bytes.len();
         let mut r = Reader(bytes);
         let kind = r.u8()?;
         if kind >= entry::KEY {
@@ -300,14 +383,15 @@ impl Db {
                 true => Ok(xs),
                 false => Err("unknown item".to_string()),
             };
+        let content = |n: u8| match n {
+            0 => Ok(Content::Same),
+            1 => Ok(Content::New),
+            2 => Ok(Content::Fill),
+            _ => Err("unknown kind of content".to_string()),
+        };
         match kind {
             entry::ADD => {
-                let content = match r.u8()? {
-                    0 => Content::Same,
-                    1 => Content::New,
-                    2 => Content::Fill,
-                    _ => return Err("unknown kind of content".into()),
-                };
+                let content = content(r.u8()?)?;
                 let inputs = r.list()?;
                 let inputs = known(self, inputs)?;
                 let key_len = r.u32()? as usize;
@@ -341,6 +425,31 @@ impl Db {
                 let take = self.all_versions(k).to_vec();
                 self.graph.update(&Request { take: take.into(), ..Request::default() });
                 self.apply_erase(k);
+            }
+            entry::GROUP => {
+                let mut group = self.new_group();
+                for _ in 0..r.u32()? {
+                    let list = |r: &mut Reader, db: &Db| r.list().and_then(|xs| known(db, xs));
+                    let bytes = |r: &mut Reader<'a>| r.u32().and_then(|n| r.take(n as usize));
+                    let step = match r.u8()? {
+                        entry::ADD => {
+                            let content = content(r.u8()?)?;
+                            let (inputs, key) = (list(&mut r, self)?, bytes(&mut r)?);
+                            if content != Content::New && self.key(key).is_none() {
+                                return Err("unknown key".into());
+                            }
+                            let value = bytes(&mut r)?;
+                            let at = at + (all - r.0.len() - value.len()) as u64;
+                            Step::Add { key, content, inputs, value, at }
+                        }
+                        entry::EXPECT => Step::Expect(bytes(&mut r)?),
+                        entry::REMOVE => Step::Remove(list(&mut r, self)?),
+                        entry::RESTORE => Step::Restore(list(&mut r, self)?),
+                        _ => return Err("unknown kind of change".into()),
+                    };
+                    self.stage(&mut group, step).map_err(|e| e.to_string())?;
+                }
+                self.commit(group).map_err(|e| e.to_string())?;
             }
             _ => return Err("unknown kind of entry".into()),
         }
@@ -512,7 +621,7 @@ impl Db {
                 self.graph.has_numbers()?;
                 Request {
                     take: old.iter().copied().collect::<Vec<_>>().into(),
-                    replaced: true,
+                    replaced: old.is_some() as usize,
                     ..none
                 }
             }
@@ -522,7 +631,7 @@ impl Db {
                     true => SOURCE,
                     false => self.graph.basis(x, &mut inputs.clone())?,
                 };
-                Request { new: Some((x, basis)), back: vec![x].into(), ..none }
+                Request { new: vec![(x, basis)].into(), back: vec![x].into(), ..none }
             }
         })
     }
@@ -630,6 +739,207 @@ impl Db {
             void: self.texts(&done.void),
             valid: self.texts(&done.valid),
         })
+    }
+
+    /// Makes many changes as one. Later ones build on earlier ones, but nobody sees only a part of
+    /// them, also not after a crash. If one of them fails, none is made. An item that has a basis in
+    /// the end is not void in between. Lean: `group_is_exact`.
+    ///
+    /// ```
+    /// use cinderblock::{Change, Db};
+    ///
+    /// let mut db = Db::in_memory();
+    /// db.add("old-scan", None, &[])?;
+    /// db.add("report", None, &["old-scan"])?;
+    /// let done = db.group(&[
+    ///     Change::Remove(vec!["old-scan"]),
+    ///     Change::Add { key: "new-scan", value: None, inputs: vec![] },
+    ///     Change::Add { key: "report", value: None, inputs: vec!["new-scan"] },
+    /// ])?;
+    /// // The report was never void.
+    /// assert_eq!((done.void, done.valid), (vec!["old-scan@1".into()], vec!["new-scan@1".into()]));
+    /// # Ok::<(), cinderblock::Error>(())
+    /// ```
+    pub fn group(&mut self, changes: &[Change]) -> Result<Grouped, Error> {
+        let done = self.make_group(changes)?;
+        let [items, void, valid] = [&done.items, &done.void, &done.valid].map(|l| self.texts(l));
+        Ok(Grouped { items, void, valid })
+    }
+
+    pub(crate) fn make_group(&mut self, changes: &[Change]) -> Result<DoneGroup, Error> {
+        if changes.is_empty() {
+            return Ok(DoneGroup::default());
+        }
+        self.begin();
+        let mut entry =
+            Entry::new(entry::GROUP).u64(self.graph.started()).u32(changes.len() as u32);
+        let mut group = self.new_group();
+        for change in changes {
+            let step = self.step(&group, change, &mut entry);
+            if let Err(e) = step.and_then(|step| self.stage(&mut group, step)) {
+                self.abandon(group);
+                return Err(e);
+            }
+            if entry.0.len() > 1 << 30 {
+                self.abandon(group);
+                return Err(Error::TooLong);
+            }
+        }
+        let done = self.commit(group)?;
+        self.log.append(&entry.0);
+        Ok(done)
+    }
+
+    /// Finds the items of a change, given what comes before it, and writes it to the entry.
+    fn step<'a>(
+        &self,
+        group: &Group,
+        change: &Change<'a>,
+        entry: &mut Entry,
+    ) -> Result<Step<'a>, Error> {
+        let mut write = |kind: u8, f: &dyn Fn(Entry) -> Entry| {
+            let e = Entry(std::mem::take(&mut entry.0)).u8(kind);
+            *entry = f(e);
+            self.log.next() + entry.0.len() as u64
+        };
+        Ok(match change {
+            Change::Add { key, value, inputs } => {
+                check_key(key)?;
+                if value.is_some_and(|v| v.len() > 1 << 20) {
+                    return Err(Error::TooLong);
+                }
+                let inputs = self.find_all(inputs)?;
+                let old = self.key(key.as_bytes()).map(|k| self.current(k));
+                if old.is_some_and(|x| inputs.contains(&x)) {
+                    return Err(Error::BasedOnReplaced(key.to_string()));
+                }
+                let content = match old.and_then(|x| group.given.get(&x)) {
+                    None => self.compare(old, *value)?,
+                    Some(given) if value.is_none_or(|v| v == *given) => Content::Same,
+                    Some(_) => return Err(Error::Twice(key.to_string())),
+                };
+                let value = match content {
+                    Content::Same => &[],
+                    _ => value.unwrap_or_default(),
+                };
+                let end = write(entry::ADD, &|e| {
+                    let e = e.u8(content as u8).list(&inputs).u32(key.len() as u32);
+                    e.bytes(key.as_bytes()).u32(value.len() as u32).bytes(value)
+                });
+                let at = end - value.len() as u64;
+                Step::Add { key: key.as_bytes(), content, inputs, value, at }
+            }
+            Change::Expect(key) => {
+                check_key(key)?;
+                write(entry::EXPECT, &|e| e.u32(key.len() as u32).bytes(key.as_bytes()));
+                Step::Expect(key.as_bytes())
+            }
+            Change::Remove(items) => {
+                let mut items = self.find_all(items)?;
+                items.retain(|&x| self.versions[x as usize].number > 0);
+                write(entry::REMOVE, &|e| e.list(&items));
+                Step::Remove(items)
+            }
+            Change::Restore(items) => {
+                let items = self.find_all(items)?;
+                if let Some(&x) = items.iter().find(|&&x| !self.is_current(x)) {
+                    return Err(Error::Replaced(self.text(x)));
+                }
+                write(entry::RESTORE, &|e| e.list(&items));
+                Step::Restore(items)
+            }
+        })
+    }
+
+    fn new_group<'a>(&self) -> Group<'a> {
+        Group {
+            before: (self.versions.len(), self.keys.len(), self.names.len()),
+            filled: Vec::new(),
+            given: HashMap::new(),
+            fates: HashMap::new(),
+            order: Vec::new(),
+            new: Vec::new(),
+            items: Vec::new(),
+        }
+    }
+
+    /// Adds a step to a group. Changes the versions and keys, but not what is valid.
+    fn stage<'a>(&mut self, group: &mut Group<'a>, step: Step<'a>) -> Result<(), Error> {
+        let mut fate = |x: u32, fate: Fate| {
+            if group.fates.insert(x, fate).is_none() {
+                group.order.push(x);
+            }
+        };
+        match step {
+            Step::Add { key, content, inputs, value, at } => {
+                let old = self.key(key).map(|k| self.current(k));
+                let x = match old {
+                    Some(x) if content != Content::New => {
+                        fate(x, Fate::Restored);
+                        x
+                    }
+                    _ => {
+                        old.into_iter().for_each(|x| fate(x, Fate::Replaced));
+                        self.new_version(key)?
+                    }
+                };
+                if content != Content::Same {
+                    let version = &mut self.versions[x as usize];
+                    if content == Content::Fill {
+                        group.filled.push((x, *version));
+                    }
+                    version.number += 1;
+                    let hash = hash(value) as u32;
+                    (version.len, version.at, version.hash) = (value.len() as u32, at, hash);
+                    group.given.insert(x, value);
+                }
+                group.new.push((x, inputs));
+                group.items.push(x);
+            }
+            Step::Expect(key) => {
+                if self.key(key).is_none() {
+                    self.new_version(key)?;
+                }
+            }
+            Step::Remove(items) => items.into_iter().for_each(|x| fate(x, Fate::Removed)),
+            Step::Restore(items) => items.into_iter().for_each(|x| fate(x, Fate::Restored)),
+        }
+        Ok(())
+    }
+
+    /// Lets a group take effect. If there is no room for it, nothing changes.
+    fn commit(&mut self, group: Group) -> Result<DoneGroup, Error> {
+        if let Err(e) = self.graph.has_room_for(&group.new) {
+            self.abandon(group);
+            return Err(e.into());
+        }
+        let with = |fate: Fate| -> Vec<u32> {
+            group.order.iter().copied().filter(|x| group.fates[x] == fate).collect()
+        };
+        let (mut take, back) = (with(Fate::Removed), with(Fate::Restored));
+        let removed = take.len();
+        take.extend(with(Fate::Replaced));
+        let out = self.graph.group_with(&take, take.len() - removed, &back, &group.new)?;
+        Ok(DoneGroup { items: group.items, void: out.void, valid: out.valid })
+    }
+
+    /// Puts everything back as it was before a group.
+    fn abandon(&mut self, group: Group) {
+        let (versions, keys, names) = group.before;
+        while self.versions.len() > versions {
+            let k = self.versions.pop().unwrap().key as usize;
+            self.of.pop(&mut self.keys[k].versions);
+            self.graph.drop_item();
+        }
+        for k in (keys..self.keys.len()).rev() {
+            let hash = hash(self.name(k as u32)) as u32;
+            self.known.remove(hash, |other| other == k as u32);
+        }
+        self.keys.truncate(keys);
+        self.names.truncate(names);
+        for (x, version) in group.filled.into_iter().filter(|f| (f.0 as usize) < versions) {
+            self.versions[x as usize] = version;
+        }
     }
 
     /// The part of an addition that is not in its [`request`](Self::request). Returns the item.
@@ -1022,12 +1332,13 @@ impl Db {
                 if b & SET == 0 || set_ids[s] != NONE {
                     continue;
                 }
-                let (place, members) = self.graph.set(s as u32);
+                let members = self.graph.set(s as u32);
                 let members: Vec<u32> = members.iter().map(|&m| item_ids[m as usize]).collect();
                 if !members.contains(&NONE) {
                     set_ids[s] = sets;
                     sets += 1;
-                    log.append(&Entry::new(entry::SET).u64(place).list(&members).0);
+                    // The first number was the place of the set, which follows from its members.
+                    log.append(&Entry::new(entry::SET).u64(0).list(&members).0);
                 }
             }
             log.write_if_long()?;
@@ -1085,12 +1396,12 @@ impl Db {
                 self.graph.load_item(flags, place, &events);
             }
             entry::SET => {
-                let place = r.u64()?;
+                r.u64()?;
                 let members = r.list()?;
                 if !members.iter().all(|&m| m & SET == 0 && self.graph.has(m)) {
                     return Err("unknown item".into());
                 }
-                self.graph.load_set(place, &members);
+                self.graph.load_set(&members);
             }
             entry::BASES => {
                 let x = r.u32()?;
