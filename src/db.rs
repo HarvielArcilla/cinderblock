@@ -1,7 +1,7 @@
 //! Items with keys, versions and content, on top of the graph.
 
 use crate::events::{Event, Kind};
-use crate::graph::{Full, Graph, SET};
+use crate::graph::{Full, Graph, Outcome, Request, SET, SOURCE};
 use crate::lists::{List, Lists};
 use crate::log::Log;
 use crate::protocol::{array, digits};
@@ -64,12 +64,16 @@ impl From<io::Error> for Error {
 
 #[derive(Clone, Copy)]
 struct Key {
-    /// Where the name is.
+    /// Where the name is, after two bytes with its length. The highest bit tells that it was erased.
     at: u64,
-    len: u32,
-    erased: bool,
     /// All that are kept, the current one last. Their numbers have no gaps.
     versions: List,
+}
+const ERASED: u64 = 1 << 63;
+impl Key {
+    fn erased(&self) -> bool {
+        self.at & ERASED != 0
+    }
 }
 
 /// One version of an item.
@@ -79,9 +83,9 @@ struct Version {
     /// Zero as long as the item is only expected.
     number: u32,
     len: u32,
+    hash: u32,
     /// Where the content is in the log.
     at: u64,
-    hash: u64,
 }
 
 /// What a call of [`Db::add`] did.
@@ -110,6 +114,8 @@ pub struct Db {
     /// The past is known after this time of the graph.
     cut: u64,
     fixed: Option<u64>,
+    /// Changes when items get other numbers.
+    pub(crate) generation: u64,
 }
 
 const NONE: u32 = u32::MAX;
@@ -129,9 +135,46 @@ mod entry {
     pub const END: u8 = 20;
 }
 
+/// A change, as a user puts it.
+pub(crate) enum Command<'a> {
+    Add { key: &'a str, value: Option<&'a [u8]>, inputs: Vec<&'a str> },
+    Remove { items: Vec<&'a str>, dry: bool },
+    Restore { items: Vec<&'a str> },
+    Erase { key: &'a str },
+}
+
+/// The same, with items as numbers.
+#[derive(Clone, PartialEq)]
+pub(crate) enum Task {
+    /// `old` is the current version, if there is one.
+    Add {
+        content: Content,
+        old: Option<u32>,
+        inputs: Vec<u32>,
+    },
+    Remove {
+        items: Vec<u32>,
+        dry: bool,
+    },
+    Restore {
+        items: Vec<u32>,
+    },
+    Erase {
+        key: u32,
+        items: Vec<u32>,
+    },
+}
+
+/// What a change did. The item is for `Add`.
+pub(crate) struct Done {
+    pub item: Option<u32>,
+    pub void: Vec<u32>,
+    pub valid: Vec<u32>,
+}
+
 /// What `ADD` does with content.
 #[derive(Clone, Copy, PartialEq)]
-enum Content {
+pub(crate) enum Content {
     /// The current version already has it, or none was given.
     Same = 0,
     /// It makes a new version.
@@ -219,6 +262,7 @@ impl Db {
             log,
             cut: 0,
             fixed: None,
+            generation: 0,
         }
     }
 
@@ -272,24 +316,30 @@ impl Db {
                     return Err("unknown key".into());
                 }
                 let value_at = at + (bytes.len() - r.0.len()) as u64;
-                self.apply_add(key, content, r.0, inputs, value_at).map_err(|e| e.to_string())?;
+                let old = self.key(key).map(|k| self.current(k));
+                let task = Task::Add { content, old, inputs };
+                let request = self.request(&task).map_err(|e| e.to_string())?;
+                self.graph.update(&request);
+                self.apply_add(key, &task, r.0, value_at).map_err(|e| e.to_string())?;
             }
             entry::EXPECT => drop(self.new_version(r.0).map_err(|e| e.to_string())?),
             entry::REMOVE => {
                 let xs = r.list()?;
                 let xs = known(self, xs)?;
-                self.graph.take_away(&xs);
+                self.graph.update(&Request { take: xs, ..Request::default() });
             }
             entry::RESTORE => {
                 let xs = r.list()?;
                 let xs = known(self, xs)?;
-                self.graph.bring_back(&xs);
+                self.graph.update(&Request { back: xs, ..Request::default() });
             }
             entry::ERASE => {
                 let k = r.u32()?;
                 if k as usize >= self.keys.len() {
                     return Err("unknown key".into());
                 }
+                let take = self.all_versions(k).to_vec();
+                self.graph.update(&Request { take, ..Request::default() });
                 self.apply_erase(k);
             }
             _ => return Err("unknown kind of entry".into()),
@@ -298,8 +348,9 @@ impl Db {
     }
 
     fn name(&self, k: u32) -> &[u8] {
-        let key = &self.keys[k as usize];
-        &self.names[key.at as usize..][..key.len as usize]
+        let at = (self.keys[k as usize].at & !ERASED) as usize;
+        let len = u16::from_le_bytes([self.names[at], self.names[at + 1]]);
+        &self.names[at + 2..][..len as usize]
     }
 
     fn key(&self, name: &[u8]) -> Option<u32> {
@@ -358,19 +409,24 @@ impl Db {
     /// The key and version of an item, as in `key@2`.
     pub(crate) fn text(&self, x: u32) -> String {
         let v = &self.versions[x as usize];
-        if self.keys[v.key as usize].erased {
+        if self.keys[v.key as usize].erased() {
             return format!("(erased)@{}", v.number);
         }
         format!("{}@{}", String::from_utf8_lossy(self.name(v.key)), v.number)
     }
 
-    /// Writes the texts of items as an array of the protocol, without a detour.
+    /// Writes the texts of items as an array of the protocol.
     pub(crate) fn reply(&self, out: &mut Vec<u8>, xs: &[u32]) {
         array(out, xs.len());
+        self.reply_part(out, xs);
+    }
+
+    /// The same, without the head of the array.
+    pub(crate) fn reply_part(&self, out: &mut Vec<u8>, xs: &[u32]) {
         for &x in xs {
             let v = &self.versions[x as usize];
             let key = &self.keys[v.key as usize];
-            let name = if key.erased { b"(erased)" } else { self.name(v.key) };
+            let name = if key.erased() { b"(erased)" } else { self.name(v.key) };
             let len = name.len() + 2 + v.number.checked_ilog10().unwrap_or(0) as usize;
             out.push(b'$');
             digits(out, len as i128);
@@ -386,6 +442,175 @@ impl Db {
         xs.iter().map(|&x| self.text(x)).collect()
     }
 
+    /// Finds the items of a command. Changes nothing.
+    pub(crate) fn resolve(&self, command: &Command) -> Result<Task, Error> {
+        Ok(match command {
+            Command::Add { key, value, inputs } => {
+                check_key(key)?;
+                if value.is_some_and(|v| v.len() > 1 << 20) {
+                    return Err(Error::TooLong);
+                }
+                let inputs = self.find_all(inputs)?;
+                let old = self.key(key.as_bytes()).map(|k| self.current(k));
+                if old.is_some_and(|x| inputs.contains(&x)) {
+                    return Err(Error::BasedOnReplaced(key.to_string()));
+                }
+                Task::Add { content: self.compare(old, *value)?, old, inputs }
+            }
+            Command::Remove { items, dry } => {
+                let mut items = self.find_all(items)?;
+                // There is nothing to remove of an item that is only expected.
+                items.retain(|&x| self.versions[x as usize].number > 0);
+                items.sort_unstable();
+                items.dedup();
+                Task::Remove { items, dry: *dry }
+            }
+            Command::Restore { items } => {
+                let items = self.find_all(items)?;
+                if let Some(&x) = items.iter().find(|&&x| !self.is_current(x)) {
+                    return Err(Error::Replaced(self.text(x)));
+                }
+                Task::Restore { items }
+            }
+            Command::Erase { key } => {
+                let k = self.key(key.as_bytes()).ok_or_else(|| Error::Unknown(key.to_string()))?;
+                Task::Erase { key: k, items: self.all_versions(k).to_vec() }
+            }
+        })
+    }
+
+    /// Whether content is new for an item whose current version is `old`.
+    fn compare(&self, old: Option<u32>, value: Option<&[u8]>) -> io::Result<Content> {
+        let Some(x) = old else { return Ok(Content::New) };
+        let old = self.versions[x as usize];
+        Ok(match value {
+            _ if old.number == 0 => Content::Fill,
+            // Different content can have the same hash.
+            Some(v)
+                if old.len != v.len() as u32
+                    || old.hash != hash(v) as u32
+                    || self.log.read(old.at, v.len())? != v =>
+            {
+                Content::New
+            }
+            _ => Content::Same,
+        })
+    }
+
+    /// What a task asks of the graph. Makes sure that there is room for all of it.
+    pub(crate) fn request(&mut self, task: &Task) -> Result<Request, Error> {
+        let none = Request::default();
+        self.graph.has_room(0)?;
+        Ok(match task {
+            Task::Remove { items, .. } | Task::Erase { items, .. } => {
+                Request { take: items.clone(), ..none }
+            }
+            Task::Restore { items } => Request { back: items.clone(), ..none },
+            Task::Add { content: Content::New, old, inputs } => {
+                // The new version comes once the old one is gone.
+                self.graph.has_room(4 * inputs.len() + 4)?;
+                self.graph.has_numbers()?;
+                Request { take: old.iter().copied().collect(), replaced: true, ..none }
+            }
+            Task::Add { old, inputs, .. } => {
+                let x = old.unwrap();
+                let basis = match inputs.is_empty() {
+                    true => SOURCE,
+                    false => self.graph.basis(x, &mut inputs.clone())?,
+                };
+                Request { new: Some((x, basis)), back: vec![x], ..none }
+            }
+        })
+    }
+
+    /// Whether a task has no effect at all.
+    fn is_idle(&self, task: &Task) -> bool {
+        match task {
+            Task::Remove { items, .. } => items.iter().all(|&x| self.graph.is_removed(x)),
+            Task::Restore { items } => !items.iter().any(|&x| self.graph.is_removed(x)),
+            _ => false,
+        }
+    }
+
+    /// Does what a command says. If that is too much for one step, this does nothing, and returns
+    /// `None`.
+    pub(crate) fn try_change(&mut self, command: &Command) -> Result<Option<Done>, Error> {
+        self.change_with(command, |graph, request, dry| match dry {
+            true => graph.try_dry(request),
+            false => graph.try_update(request),
+        })
+    }
+
+    /// Does what a command says, however long it takes.
+    fn change(&mut self, command: &Command) -> Result<Done, Error> {
+        let done = self.change_with(command, |graph, request, dry| {
+            Some(match dry {
+                true => Outcome { void: graph.dry_remove(&request.take), valid: Vec::new() },
+                false => graph.update(request),
+            })
+        })?;
+        Ok(done.unwrap())
+    }
+
+    fn change_with(
+        &mut self,
+        command: &Command,
+        update: impl FnOnce(&mut Graph, &Request, bool) -> Option<Outcome>,
+    ) -> Result<Option<Done>, Error> {
+        let task = self.resolve(command)?;
+        if self.is_idle(&task) {
+            return Ok(Some(Done { item: None, void: Vec::new(), valid: Vec::new() }));
+        }
+        let request = self.request(&task)?;
+        let dry = matches!(task, Task::Remove { dry: true, .. });
+        if !dry {
+            self.begin();
+        }
+        let Some(out) = update(&mut self.graph, &request, dry) else { return Ok(None) };
+        let item = if dry { None } else { self.finish(command, &task)? };
+        Ok(Some(self.done(item, &task, out)))
+    }
+
+    /// Starts an update at the present time.
+    pub(crate) fn begin(&mut self) {
+        let now = self.now();
+        self.graph.begin(now);
+    }
+
+    /// What to tell the user.
+    pub(crate) fn done(&self, item: Option<u32>, task: &Task, out: Outcome) -> Done {
+        let Outcome { void, mut valid } = out;
+        if let (Task::Add { content: Content::New, .. }, Some(x)) = (task, item) {
+            valid.extend(Some(x).filter(|&x| self.graph.is_valid(x)));
+        }
+        Done { item, void, valid }
+    }
+
+    /// Does the rest of a change after its [`request`](Self::request) has taken effect, and logs it.
+    pub(crate) fn finish(&mut self, command: &Command, task: &Task) -> Result<Option<u32>, Error> {
+        let now = self.graph.started();
+        let mut item = None;
+        match (command, task) {
+            (Command::Add { key, value, .. }, Task::Add { content, inputs, .. }) => {
+                let value = if *content == Content::Same { None } else { *value };
+                let value = value.unwrap_or_default();
+                let entry = Entry::new(entry::ADD).u64(now).u8(*content as u8).list(inputs);
+                let entry = entry.u32(key.len() as u32).bytes(key.as_bytes());
+                let value_at = self.log.next() + entry.0.len() as u64;
+                item = Some(self.apply_add(key.as_bytes(), task, value, value_at)?);
+                self.log.append(&entry.bytes(value).0);
+            }
+            (_, Task::Remove { items, .. }) => self.save_items(entry::REMOVE, now, items),
+            (_, Task::Restore { items }) => self.save_items(entry::RESTORE, now, items),
+            (_, Task::Erase { key, .. }) => {
+                self.apply_erase(*key);
+                self.log.append(&Entry::new(entry::ERASE).u64(now).u32(*key).0);
+            }
+            (_, Task::Add { .. }) => unreachable!(),
+        }
+        Ok(item)
+    }
+
     /// Adds an item, or another basis for it. Without `inputs`, it is a source. If there is
     /// a `value` that differs from the current content, this makes a new version, which
     /// replaces the old one. An item that was removed comes back.
@@ -395,94 +620,35 @@ impl Db {
         value: Option<&[u8]>,
         inputs: &[&str],
     ) -> Result<Added, Error> {
-        let (x, void, valid) = self.add_item(key, value, inputs)?;
-        Ok(Added { item: self.text(x), void: self.texts(&void), valid: self.texts(&valid) })
+        let done = self.change(&Command::Add { key, value, inputs: inputs.into() })?;
+        Ok(Added {
+            item: self.text(done.item.unwrap()),
+            void: self.texts(&done.void),
+            valid: self.texts(&done.valid),
+        })
     }
 
-    /// [`add`](Self::add), with items as numbers.
-    pub(crate) fn add_item(
-        &mut self,
-        key: &str,
-        value: Option<&[u8]>,
-        inputs: &[&str],
-    ) -> Result<(u32, Vec<u32>, Vec<u32>), Error> {
-        check_key(key)?;
-        if value.is_some_and(|v| v.len() > 1 << 20) {
-            return Err(Error::TooLong);
-        }
-        let inputs = self.find_all(inputs)?;
-        let content = match self.key(key.as_bytes()).map(|k| self.current(k)) {
-            None => Content::New,
-            Some(x) => {
-                let old = self.versions[x as usize];
-                let same = |v: &[u8]| {
-                    // Different content can have the same hash.
-                    Ok::<_, io::Error>(
-                        old.len == v.len() as u32
-                            && old.hash == hash(v)
-                            && self.log.read(old.at, v.len())? == v,
-                    )
-                };
-                if inputs.contains(&x) {
-                    return Err(Error::BasedOnReplaced(key.into()));
-                }
-                match value {
-                    _ if old.number == 0 => Content::Fill,
-                    Some(v) if !same(v)? => Content::New,
-                    _ => Content::Same,
-                }
-            }
-        };
-        let value = if content == Content::Same { &[] } else { value.unwrap_or_default() };
-        let now = self.now();
-        let entry = Entry::new(entry::ADD).u64(now).u8(content as u8).list(&inputs);
-        let entry = entry.u32(key.len() as u32).bytes(key.as_bytes());
-        let value_at = self.log.next() + entry.0.len() as u64;
-        self.graph.begin(now);
-        let (x, void, valid) = self.apply_add(key.as_bytes(), content, value, inputs, value_at)?;
-        self.log.append(&entry.bytes(value).0);
-        Ok((x, void, valid))
-    }
-
-    fn apply_add(
-        &mut self,
-        name: &[u8],
-        content: Content,
-        value: &[u8],
-        mut inputs: Vec<u32>,
-        at: u64,
-    ) -> Result<(u32, Vec<u32>, Vec<u32>), Error> {
-        let before = self.key(name).map(|k| self.current(k));
-        self.graph.has_room(4 * inputs.len() + 4)?;
-        let x = match before {
-            Some(x) if content != Content::New => x,
+    /// The part of an addition that is not in its [`request`](Self::request). Returns the item.
+    fn apply_add(&mut self, name: &[u8], task: &Task, value: &[u8], at: u64) -> Result<u32, Error> {
+        let Task::Add { content, old, inputs } = task else { unreachable!() };
+        let x = match old {
+            Some(x) if *content != Content::New => *x,
             _ => self.new_version(name)?,
         };
-        if content != Content::Same {
+        if *content != Content::Same {
             let version = &mut self.versions[x as usize];
             version.number += 1;
-            (version.len, version.at, version.hash) = (value.len() as u32, at, hash(value));
+            (version.len, version.at, version.hash) = (value.len() as u32, at, hash(value) as u32);
         }
-        let mut valid = if inputs.is_empty() {
-            self.graph.add_source(x)?
-        } else {
-            self.graph.add_basis(x, &mut inputs)?
-        };
-        let mut void = Vec::new();
-        match before {
-            Some(old) if old != x => {
-                void = self.graph.take_away(&[old]);
-                // The new version can also rest on the old one through others.
-                let brief: HashSet<u32> =
-                    valid.iter().copied().filter(|&v| !self.graph.is_valid(v)).collect();
-                if !brief.is_empty() {
-                    valid.retain(|v| !brief.contains(v));
-                    void.retain(|v| !brief.contains(v));
-                }
+        if *content == Content::New {
+            // Nothing is based on it yet, so this is a small update.
+            if inputs.is_empty() {
+                self.graph.add_source(x)?;
+            } else {
+                self.graph.add_basis(x, &mut inputs.clone())?;
             }
-            _ => valid.extend(self.graph.bring_back(&[x])),
         }
-        Ok((x, void, valid))
+        Ok(x)
     }
 
     /// A version without content. The first has number 0, others that of the one before.
@@ -496,15 +662,16 @@ impl Db {
             n => self.versions[self.of.at(*versions, n - 1) as usize].number,
         };
         self.of.push(versions, x);
-        self.versions.push(Version { key: k, number, len: 0, at: 0, hash: hash(b"") });
+        self.versions.push(Version { key: k, number, len: 0, at: 0, hash: hash(b"") as u32 });
         Ok(x)
     }
 
     fn new_key(&mut self, name: &[u8], erased: bool) -> u32 {
         let k = self.keys.len() as u32;
-        let at = self.names.len() as u64;
+        let at = self.names.len() as u64 | if erased { ERASED } else { 0 };
+        self.names.extend((name.len() as u16).to_le_bytes());
         self.names.extend(name);
-        self.keys.push(Key { at, len: name.len() as u32, erased, versions: List::default() });
+        self.keys.push(Key { at, versions: List::default() });
         if !erased {
             self.known.insert(hash(name) as u32, k);
         }
@@ -533,80 +700,41 @@ impl Db {
     /// Removes items, all at once. Returns everything that became void, including them.
     /// If `dry`, nothing changes.
     pub fn remove(&mut self, items: &[&str], dry: bool) -> Result<Vec<String>, Error> {
-        let void = self.remove_items(items, dry)?;
-        Ok(self.texts(&void))
+        let done = self.change(&Command::Remove { items: items.into(), dry })?;
+        Ok(self.texts(&done.void))
     }
 
     /// The same, but returns only how many became void.
     pub fn remove_count(&mut self, items: &[&str], dry: bool) -> Result<usize, Error> {
-        Ok(self.remove_items(items, dry)?.len())
-    }
-
-    pub(crate) fn remove_items(&mut self, items: &[&str], dry: bool) -> Result<Vec<u32>, Error> {
-        let mut xs = self.find_all(items)?;
-        // There is nothing to remove of an item that is only expected.
-        xs.retain(|&x| !self.graph.is_removed(x) && self.versions[x as usize].number > 0);
-        xs.sort_unstable();
-        xs.dedup();
-        if xs.is_empty() || dry {
-            return Ok(self.graph.dry_remove(&xs));
-        }
-        let now = self.now();
-        self.graph.begin(now);
-        let void = self.graph.remove(&xs)?;
-        self.save_items(entry::REMOVE, now, &xs);
-        Ok(void)
+        Ok(self.change(&Command::Remove { items: items.into(), dry })?.void.len())
     }
 
     /// Takes back the removal of items. Returns everything that became valid.
     pub fn restore(&mut self, items: &[&str]) -> Result<Vec<String>, Error> {
-        let valid = self.restore_items(items)?;
-        Ok(self.texts(&valid))
-    }
-
-    pub(crate) fn restore_items(&mut self, items: &[&str]) -> Result<Vec<u32>, Error> {
-        let mut xs = self.find_all(items)?;
-        if let Some(&x) = xs.iter().find(|&&x| !self.is_current(x)) {
-            return Err(Error::Replaced(self.text(x)));
-        }
-        xs.retain(|&x| self.graph.is_removed(x));
-        if xs.is_empty() {
-            return Ok(Vec::new());
-        }
-        let now = self.now();
-        self.graph.begin(now);
-        let valid = self.graph.restore(&xs)?;
-        self.save_items(entry::RESTORE, now, &xs);
-        Ok(valid)
+        let done = self.change(&Command::Restore { items: items.into() })?;
+        Ok(self.texts(&done.valid))
     }
 
     /// Removes all versions of an item for good. Key and content can no longer be read, and
     /// the next [`compact`](Self::compact) deletes them from the disk. Returns everything
     /// that became void.
     pub fn erase(&mut self, key: &str) -> Result<Vec<String>, Error> {
-        let k = self.key(key.as_bytes()).ok_or_else(|| Error::Unknown(key.into()))?;
-        self.graph.has_room(0)?;
-        let now = self.now();
-        self.graph.begin(now);
-        let void = self.apply_erase(k);
-        self.log.append(&Entry::new(entry::ERASE).u64(now).u32(k).0);
-        Ok(self.texts(&void))
+        let done = self.change(&Command::Erase { key })?;
+        Ok(self.texts(&done.void))
     }
 
-    fn apply_erase(&mut self, k: u32) -> Vec<u32> {
-        let all = self.all_versions(k).to_vec();
-        let void = self.graph.take_away(&all);
-        if !self.keys[k as usize].erased {
+    /// The part of an erasure that is not in its [`request`](Self::request).
+    fn apply_erase(&mut self, k: u32) {
+        if !self.keys[k as usize].erased() {
             let name = self.name(k).to_vec();
             self.known.remove(hash(&name) as u32, |other| other == k);
-            let key = &mut self.keys[k as usize];
-            key.erased = true;
-            self.names[key.at as usize..][..key.len as usize].fill(0);
+            let at = &mut self.keys[k as usize].at;
+            self.names[*at as usize + 2..][..name.len()].fill(0);
+            *at |= ERASED;
         }
-        for x in all {
+        for x in self.all_versions(k).to_vec() {
             self.versions[x as usize].len = 0;
         }
-        void
     }
 
     /// Whether an item is or was valid. `None` if there is or was no such item.
@@ -625,14 +753,22 @@ impl Db {
 
     /// The items that are directly based on an item.
     pub fn uses(&self, item: &str) -> Result<Vec<String>, Error> {
-        let mut users: Vec<u32> = self.graph.users(self.find(item, u64::MAX)?).collect();
+        let mut users = self.users(item)?;
         users.sort_unstable();
         users.dedup();
         Ok(self.texts(&users))
     }
 
+    /// The same as numbers, in no order, and maybe with repetitions.
+    pub(crate) fn users(&self, item: &str) -> Result<Vec<u32>, Error> {
+        Ok(self.graph.users(self.find(item, u64::MAX)?).collect())
+    }
+
     /// Whether a removed version was replaced by a newer one at the time.
     fn was_replaced(&self, x: u32, t: u64) -> bool {
+        if self.graph.replaced(x).is_some_and(|r| r <= t) {
+            return true;
+        }
         let all = self.all_versions(self.versions[x as usize].key);
         let next = all.partition_point(|&y| y <= x);
         all.get(next).and_then(|&y| self.graph.created(y)).is_some_and(|c| c <= t)
@@ -668,7 +804,7 @@ impl Db {
         while let Some((y, before)) = self.graph.cause(x, t) {
             (x, t) = (y, before);
         }
-        let state = if self.keys[self.versions[x as usize].key as usize].erased {
+        let state = if self.keys[self.versions[x as usize].key as usize].erased() {
             "erased"
         } else if self.was_replaced(x, t) {
             "replaced"
@@ -773,6 +909,7 @@ impl Db {
                     format!("was based on {}", self.texts(inputs).join(", "))
                 }
                 Kind::Source => "was added as a source".into(),
+                Kind::Replaced => "was replaced".into(),
                 Kind::Removed if self.was_replaced(x, e.time()) => "was replaced".into(),
                 Kind::Removed => "was removed".into(),
                 Kind::Restored => "was restored".into(),
@@ -791,9 +928,9 @@ impl Db {
 
     /// Numbers about the database, as names and values.
     pub fn info(&self) -> Vec<(&'static str, u64)> {
-        let meta = self.names.capacity()
-            + self.keys.capacity() * size_of::<Key>()
-            + self.versions.capacity() * size_of::<Version>()
+        let meta = self.names.len()
+            + self.keys.len() * size_of::<Key>()
+            + self.versions.len() * size_of::<Version>()
             + self.of.bytes()
             + self.known.bytes();
         vec![
@@ -830,6 +967,10 @@ impl Db {
         &self.graph
     }
 
+    pub(crate) fn graph_mut(&mut self) -> &mut Graph {
+        &mut self.graph
+    }
+
     /// Makes the log as short as possible, and frees memory. Deletes what was erased. Without
     /// `keep`, the whole past stays. With it, only that of so many milliseconds until now does,
     /// and versions that were replaced and void before are deleted.
@@ -850,7 +991,7 @@ impl Db {
         let mut log = self.log.successor()?;
         let mut key_ids = vec![NONE; self.keys.len()];
         let mut n = 0;
-        for k in (0..self.keys.len()).filter(|&k| !self.keys[k].erased) {
+        for k in (0..self.keys.len()).filter(|&k| !self.keys[k].erased()) {
             log.append(&Entry::new(entry::KEY).bytes(self.name(k as u32)).0);
             key_ids[k] = n;
             n += 1;
@@ -906,7 +1047,7 @@ impl Db {
         let long = self.graph.long();
         let entry = Entry::new(entry::END).u64(self.graph.clock()).u64(cut).u32(long.len() as u32);
         log.append(&long.iter().fold(entry, |e, l| e.u64(l.0).u64(l.1)).0);
-        let mut new = Db { fixed: self.fixed, ..Db::in_memory() };
+        let mut new = Db { fixed: self.fixed, generation: self.generation + 1, ..Db::in_memory() };
         log.reread(|at, entry| new.replay(at, entry))?;
         new.log = log;
         Ok(new)
@@ -916,7 +1057,7 @@ impl Db {
     /// until `cut` do not, as they never become valid again. Lean: `forgetting_is_safe`.
     fn keeps(&self, items: &[u32], cut: u64) -> bool {
         items.iter().all(|&x| {
-            !self.keys[self.versions[x as usize].key as usize].erased
+            !self.keys[self.versions[x as usize].key as usize].erased()
                 && (self.graph.last_change(x) > cut || !self.was_replaced(x, cut))
         })
     }
@@ -936,7 +1077,7 @@ impl Db {
                 let k = self.keys.get_mut(key as usize).ok_or("unknown key")?;
                 self.of.push(&mut k.versions, x);
                 let (len, at) = (r.0.len() as u32, end - r.0.len() as u64);
-                self.versions.push(Version { key, number, len, at, hash: hash(r.0) });
+                self.versions.push(Version { key, number, len, at, hash: hash(r.0) as u32 });
                 self.graph.load_item(flags, place, &events);
             }
             entry::SET => {

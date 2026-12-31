@@ -143,6 +143,7 @@ fn agrees_with_the_definition() {
 #[test]
 fn removal_only_follows_what_is_lost() {
     let mut g = Graph::default();
+    g.small = u64::MAX;
     let n = 100_000;
     (0..n).for_each(|_| _ = g.add_item().unwrap());
     g.add_source(0).unwrap();
@@ -166,7 +167,7 @@ fn removal_only_follows_what_is_lost() {
     g.steps = 0;
     assert_eq!(
         (g.sets(), g.remove(&(0..10).collect::<Vec<_>>()).unwrap().len(), g.steps),
-        (1, 1010, 1010 + 1000)
+        (1, 1010, 10 + 1000)
     );
 }
 

@@ -26,10 +26,12 @@ pub(crate) enum Kind {
     BornBasis,
     /// It became a source, and valid at once.
     BornSource,
+    /// A newer version took its place.
+    Replaced,
 }
-const KINDS: [Kind; 10] = {
+const KINDS: [Kind; 11] = {
     use Kind::*;
-    [Basis, Source, Removed, Restored, Rose, Returned, Moved, Fell, BornBasis, BornSource]
+    [Basis, Source, Removed, Restored, Rose, Returned, Moved, Fell, BornBasis, BornSource, Replaced]
 };
 
 /// An event and its time in one number, so that events sort by time.
@@ -145,16 +147,6 @@ impl Events {
         }
     }
 
-    /// Changes the last event.
-    pub fn replace(&mut self, c: Chain, event: Event) {
-        self.events[c.last as usize - 1] = event;
-    }
-
-    /// Drops the last event of an item.
-    pub fn pop(&mut self, c: &mut Chain) {
-        *c = Chain { last: self.before(c.last), len: c.len - 1 };
-    }
-
     /// The events until a time, the last one first.
     pub fn until(&self, c: Chain, t: u64) -> impl Iterator<Item = Event> + '_ {
         let mut at = self.back(c, |e| e.time() > t);
@@ -197,7 +189,7 @@ impl Events {
     }
 
     pub fn bytes(&self) -> usize {
-        8 * self.events.capacity() + 4 * self.before.capacity() + 8 * self.links.capacity()
+        8 * self.events.len() + 4 * self.before.len() + 8 * self.links.len()
     }
 }
 
@@ -215,10 +207,6 @@ mod tests {
             let event = Event::new(3 * i, KINDS[i as usize % 8]);
             events.push(&mut chains[c], event);
             plain[c].push(event);
-            if i % 11 == 0 {
-                events.pop(&mut chains[c]);
-                plain[c].pop();
-            }
         }
         for (c, plain) in chains.iter().zip(&plain) {
             assert_eq!(events.first(*c), plain.first().copied());

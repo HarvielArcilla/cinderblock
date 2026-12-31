@@ -11,6 +11,7 @@ const HELP: &str = "Usage: cinderblock [options]                 runs the server
   --sync WHEN          always (default) or everysec
   --keep-history TIME  how much of the past COMPACT keeps: all (default), or a length of
                        time such as 90d, 12h, 30m or 45s
+  --threads N          cores for a large change (default: all)
 
 Without a command, cli reads commands from the keyboard or the standard input:
   ADD report VALUE \"some text\" BASED ON scan
@@ -41,7 +42,8 @@ fn main() {
         }
     }
     let (mut dir, mut listen) = ("cinderblock-data".to_string(), ADDRESS.to_string());
-    let mut config = Config { sync: Sync::Always, keep: None };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut config = Config { sync: Sync::Always, keep: None, threads };
     let mut args = args.into_iter();
     while let Some(option) = args.next() {
         let value = args.next().unwrap_or_else(|| fail(format!("no value for {option}\n\n{HELP}")));
@@ -50,6 +52,9 @@ fn main() {
             ("--listen", _) => listen = value,
             ("--sync", "always") => config.sync = Sync::Always,
             ("--sync", "everysec") => config.sync = Sync::EverySecond,
+            ("--threads", n) if n.parse().is_ok_and(|n: usize| n > 0) => {
+                config.threads = n.parse().unwrap();
+            }
             ("--keep-history", "all") => config.keep = None,
             ("--keep-history", t) if cinderblock::duration(t).is_some() => {
                 config.keep = cinderblock::duration(t);

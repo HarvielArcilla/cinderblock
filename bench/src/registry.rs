@@ -23,8 +23,8 @@ pub fn run(dir: &str) {
         spent += start.elapsed();
     });
     println!(
-        "{n} items ({} valid), {bases} bases, {inputs} inputs, {} shared sets. Built in {:.1} s, {} MB, {} bytes per item.\n",
-        g.valid(), g.sets(), spent.as_secs_f64(), g.bytes() >> 20, g.bytes() / n
+        "{n} items ({} valid), {bases} bases, {inputs} inputs, {} shared sets. Built in {:.1} s, {} MB, {} bytes per item, {} per item or basis.\n",
+        g.valid(), g.sets(), spent.as_secs_f64(), g.bytes() >> 20, g.bytes() / n, g.bytes() / (n + bases)
     );
     println!("Of this, history: {} MB\n", g.history_bytes() >> 20);
     let names: Vec<String> = std::fs::read_to_string(format!("{dir}/crates.names"))

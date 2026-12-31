@@ -56,4 +56,13 @@ done
 if [ -n "${DATA:-}" ]; then
   "$bench" algorithms "$DATA"
   "$bench" registry "$DATA"
+  "$server" --dir "$tmp/cinderblock" --listen 127.0.0.1:7601 --sync everysec 2>>"$tmp/log" &
+  pids+=($!)
+  sleep 1
+  CINDERBLOCK=127.0.0.1:7601 "$bench" pauses "$DATA"
+  stop
 fi
+# Items of the largest graph. 100 million take 7 GB of memory.
+for n in ${SCALE:-1000000 10000000}; do
+  "$bench" scale "$n"
+done

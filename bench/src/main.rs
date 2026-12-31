@@ -3,9 +3,11 @@
 //! Usage: cinderblock-bench memory|lineage|crates DATA, with the addresses of the servers in
 //! CINDERBLOCK, REDIS, FALKOR and POSTGRES. Or: cinderblock-bench registry DATA
 mod dataflow;
+mod pauses;
 mod published;
 mod registry;
 mod resp;
+mod scale;
 mod state;
 mod stores;
 mod world;
@@ -147,6 +149,8 @@ fn main() {
         "crates" => world::crates(&args[2]),
         "algorithms" => return algorithms(&args[2]),
         "registry" => return registry::run(&args[2]),
+        "scale" => return scale::run(args[2].parse().unwrap()),
+        "pauses" => return pauses::run(&args[2]),
         _ => panic!("unknown workload"),
     };
     let inputs: usize = w.bases.iter().map(|b| b.1.len()).sum();

@@ -14,21 +14,43 @@ impl List {
 
     /// Numbers that one more may take.
     pub fn growth(self) -> usize {
-        if self.len.is_power_of_two() {
-            2 * self.len as usize
-        } else {
-            0
+        match self.len {
+            0 => 0,
+            1 => size(0),
+            n => class(n).map_or(0, |c| size(c + 1)),
         }
     }
 }
 
-/// Lists only grow. Each has room for the next power of two, and moves when that is
-/// used up. The old place is given to another list.
+/// Sizes of places: 2, 3, 4, 6, 8, 12, 16 and so on.
+fn size(class: usize) -> usize {
+    (2 + class % 2) << (class / 2)
+}
+
+/// The class of places that a list of this length fills, if there is one.
+fn class(len: u32) -> Option<usize> {
+    let zeros = len.trailing_zeros() as usize;
+    match len >> zeros {
+        1 => Some(2 * (zeros - 1)),
+        3 => Some(2 * zeros + 1),
+        _ => None,
+    }
+}
+
+/// Each list is in a place with some room to spare, and moves when that is used up. The old place
+/// is given to another list.
+struct Free([Vec<u32>; 64]);
+impl Default for Free {
+    fn default() -> Free {
+        Free(std::array::from_fn(|_| Vec::new()))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Lists {
     pool: Vec<u32>,
-    /// Places that are free, by the logarithm of their size.
-    free: [Vec<u32>; 32],
+    /// Places that are free, by class.
+    free: Free,
 }
 
 impl Lists {
@@ -55,9 +77,9 @@ impl Lists {
     }
 
     fn room(&mut self, class: usize) -> u32 {
-        self.free[class].pop().unwrap_or_else(|| {
+        self.free.0[class].pop().unwrap_or_else(|| {
             let at = self.pool.len();
-            self.pool.resize(at + (1 << class), 0);
+            self.pool.resize(at + size(class), 0);
             at as u32
         })
     }
@@ -66,24 +88,35 @@ impl Lists {
         match list.len {
             0 => list.at = value,
             1 => {
-                let at = self.room(1);
+                let at = self.room(0);
                 self.pool[at as usize] = list.at;
                 self.pool[at as usize + 1] = value;
                 list.at = at;
             }
             n => {
-                if n.is_power_of_two() {
-                    let class = n.trailing_zeros() as usize;
+                if let Some(class) = class(n) {
                     let at = self.room(class + 1);
                     let old = list.at as usize;
                     self.pool.copy_within(old..old + n as usize, at as usize);
-                    self.free[class].push(list.at);
+                    self.free.0[class].push(list.at);
                     list.at = at;
                 }
                 self.pool[(list.at + n) as usize] = value;
             }
         }
         list.len += 1;
+    }
+
+    /// Drops the last number.
+    pub fn pop(&mut self, list: &mut List) {
+        list.len -= 1;
+        if list.len == 0 {
+            list.at = 0;
+        } else if list.len == 1 {
+            let at = list.at;
+            list.at = self.pool[at as usize];
+            self.free.0[0].push(at);
+        }
     }
 
     /// A list that is not meant to grow, without room to spare.
@@ -97,6 +130,38 @@ impl Lists {
     }
 
     pub fn bytes(&self) -> usize {
-        4 * self.pool.capacity() + self.free.iter().map(|f| 4 * f.capacity()).sum::<usize>()
+        4 * self.pool.len() + self.free.0.iter().map(|f| 4 * f.capacity()).sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_lists() {
+        let mut lists = Lists::default();
+        let (mut all, mut plain) = (vec![List::default(); 50], vec![Vec::new(); 50]);
+        let mut r = 1u64;
+        for i in 0..60_000 {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let k = (r >> 33) as usize % 50 * ((r >> 50) as usize % 50) / 50;
+            if r >> 60 == 0 && !plain[k].is_empty() {
+                lists.pop(&mut all[k]);
+                plain[k].pop();
+            } else {
+                let before = lists.len();
+                let room = all[k].growth();
+                lists.push(&mut all[k], i);
+                plain[k].push(i);
+                assert!(lists.len() - before <= room);
+            }
+            assert_eq!(lists.get(&all[k]), plain[k]);
+        }
+        for (l, p) in all.iter().zip(&plain) {
+            assert_eq!(lists.get(l), p);
+        }
+        assert!([2, 3, 4, 6, 8, 12, 16].into_iter().enumerate().all(|(c, n)| size(c) == n));
+        assert!((0..60).all(|c| size(c) > u32::MAX as usize || class(size(c) as u32) == Some(c)));
     }
 }

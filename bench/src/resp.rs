@@ -78,6 +78,30 @@ impl Resp {
             r => r,
         }
     }
+    /// Like [`ask`](Self::ask), but keeps nothing of the reply. Millions of small texts would slow
+    /// down whatever else this process does.
+    pub fn skip<S: AsRef<[u8]>>(&mut self, words: &[S]) {
+        self.queue(words);
+        self.waiting = 0;
+        self.send();
+        let (mut left, mut line) = (1u64, Vec::new());
+        while left > 0 {
+            line.clear();
+            self.input.read_until(b'\n', &mut line).unwrap();
+            let number =
+                || std::str::from_utf8(&line[1..]).unwrap().trim_end().parse::<u64>().unwrap();
+            left -= 1;
+            match line[0] {
+                b'*' => left += number(),
+                b'$' if line[1] != b'-' => {
+                    std::io::copy(&mut (&mut self.input).take(number() + 2), &mut std::io::sink())
+                        .unwrap();
+                }
+                b'-' => panic!("{}", String::from_utf8_lossy(&line)),
+                _ => {}
+            }
+        }
+    }
     fn reply(&mut self) -> Reply {
         let mut line = String::new();
         self.input.read_line(&mut line).unwrap();

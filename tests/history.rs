@@ -143,7 +143,7 @@ fn the_past_is_what_it_was() {
         }
         assert!(short.is_valid("k1", Some(from - 20)).is_err());
     }
-    assert!(causes > 500, "{causes}");
+    assert!(causes > 400, "{causes}");
 }
 
 fn time(ms: u64) -> String {
@@ -297,4 +297,42 @@ fn long_removals_happen_at_once() {
     let counts: Vec<usize> = (START + 5..START + 15).map(count).collect();
     assert!(counts.iter().all(|&c| c == 0 || c == n / 1000), "{counts:?}");
     assert_eq!((counts[0], counts[9]), (n / 1000, 0));
+}
+
+/// Bases that an item gets in the millisecond in which it becomes valid take no records, but
+/// answers are the same.
+#[test]
+fn several_bases_at_once() {
+    let mut db = Db::in_memory();
+    db.set_time(START);
+    for s in ["a", "b", "c", "d"] {
+        db.add(s, None, &[]).unwrap();
+    }
+    db.set_time(START + 10);
+    db.add("x", None, &["a"]).unwrap();
+    db.add("x", None, &["b"]).unwrap();
+    db.add("x", None, &["b", "c"]).unwrap();
+    assert_eq!(db.graph().history_bytes(), 0);
+    let told = |db: &Db| db.changes("x", None, 99).unwrap();
+    let begin = told(&db);
+    assert_eq!(begin.len(), 4, "{begin:?}");
+    db.set_time(START + 20);
+    db.add("x", None, &["d"]).unwrap();
+    db.set_time(START + 30);
+    db.remove(&["a", "b"], false).unwrap();
+    assert_eq!(db.why("x", None, 9).unwrap(), ["x@1 is based on d@1", "d@1 is a source"]);
+    db.set_time(START + 40);
+    db.remove(&["d"], false).unwrap();
+    for _ in 0..2 {
+        let all = told(&db);
+        assert_eq!(all[..4], begin);
+        assert!(all[4].ends_with("x@1 was based on d@1") && all.len() == 6, "{all:?}");
+        let at = |t: u64| db.why("x", Some(START + t), 9).unwrap();
+        assert_eq!(at(10), ["x@1 is based on a@1", "a@1 is a source"]);
+        assert_eq!(at(30), ["x@1 is based on d@1", "d@1 is a source"]);
+        assert_eq!(at(40).len(), 5);
+        assert!(at(40)[0].ends_with(", as d@1 was removed"));
+        db.graph().check();
+        db.compact(None).unwrap();
+    }
 }

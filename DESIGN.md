@@ -36,7 +36,7 @@ support. Loops need no separate algorithm.
 
 ### What is proved
 
-68 theorems in total, without `sorry` or additional axioms. The most important ones:
+89 theorems in total, without `sorry` or additional axioms. The most important ones:
 
 | Property | Theorem |
 |---|---|
@@ -48,6 +48,12 @@ support. Loops need no separate algorithm.
 | If each basis is recorded together with its item, no basis is ever late | `order_lasts`, `Ordered.none_late` |
 | A removal that is undone leaves no trace. The order of updates does not matter | `history_does_not_matter` |
 | For a set of inputs, the latest place is all that has to be stored to know whether a basis is early | `latest_is_enough` |
+| Items can become void in any order, on any number of cores, and with outdated news of each other. The same items are valid in the end | `any_order_will_do`, `old_news_is_safe` |
+| Working in rounds gives the same result, and handles each item once | `rounds_agree`, `each_once`, `riseRounds_spec` |
+| A plan for a graph that has changed since is repaired by looking only at what the changes touched | `repair_is_exact` |
+| A plan takes effect at once, although it is copied to the graph later, in any order | `copying_is_invisible` |
+| Of what became void, only items with a late basis can have another one | `only_late_bases_return` |
+| Counts stay right on the way back as well, so returning items do not have to look at their bases | `count_is_kept_on_return` |
 | `WHY` ends at sources and never goes in circles | `why_ends` |
 | The stored count stays right with one subtraction per use | `count_is_kept` |
 | Forgetting replaced versions and all bases that use them changes no other item, now or later | `forgetting_is_safe` |
@@ -64,6 +70,26 @@ computation from scratch (`proofs/TestEngine.lean`).
 - For arbitrary loops, no algorithm is known to be fast in general, and there are conditional lower bounds (OMv conjecture,
   Henzinger et al., STOC 2015).
 
+## Large changes
+
+An update of up to 100,000 steps changes the graph directly, which takes a few milliseconds at most. A larger one is taken back,
+and made as a plan. ([`Rounds.lean`](proofs/Cinderblock/Rounds.lean), [`plan.rs`](src/plan.rs))
+
+1. **Plan.** The plan holds only what differs from the graph. It is made in rounds. In each round, all items whose turn it is are
+   shared out between the cores. Each core locks the graph for a few items at a time, so others get their turn.
+2. **Snapshot.** The plan reads the graph as it was when it began. Whoever changes the graph meanwhile keeps a copy of
+   what it overwrites, until the plan is done.
+3. **Repair.** The plan is adapted to what the changes touched. This is repeated until little is left, and the last time happens
+   in the same step as 4.
+4. **Taking effect.** The plan is attached to the graph. From then on, everyone sees the graph through the plan. This is one step, however
+   large the plan is.
+5. **Copying.** The plan is copied to the graph in small parts. Whoever wants to change an item copies it first.
+
+Only one plan exists at a time. Compaction waits for it.
+
+Items that become void in the same round have the same time in the history. Items that return get a place each: with one place for a whole
+round, more bases were late, and 1.7 times as many items were voided in vain on a workload full of loops.
+
 ## Optimizations
 
 | Optimization | Effect | Evidence |
@@ -74,6 +100,10 @@ computation from scratch (`proofs/TestEngine.lean`).
 | Removal and replacement in one update | An item that gets a new basis at once is not reported as void | `update_is_exact` covers mixed updates |
 | Bring items back in the order in which they were found | Places stay close to the number of steps from sources, so fewer bases are late | Measured. The proofs hold for any order |
 | Keep what an update reads of each item in 16 bytes, apart from the rest | Fewer waits for memory | Measured |
+| Do not look for another basis if none was late | Most items that become void are done with one visit | Proved and measured |
+| Keep counting early bases of void items during an update | Restoring 4 million items took 0.8 s instead of 3.0 s in process | Proved and measured |
+| No records for bases that an item gets in the millisecond in which it becomes valid | Less history. How much depends on the data | Tested |
+| Lists grow by a third or a half, not by a factor of two | Less spare room | Measured |
 | Graph in memory, content on disk | No disk reads to find out what becomes void | See below |
 
 Rejected:
@@ -125,10 +155,11 @@ Questions about the past are answered from recorded changes ([`History.lean`](pr
 | Every change of the graph | Log on disk, written before the reply. Compaction replaces it with a snapshot |
 | Content of each version | Files on disk that are only appended to, found by position |
 
-Measured: 85 to 160 bytes per item for the graph, and 60 to 80 more for the key and version. With 32-bit numbers, one graph is
-limited to about 850 million versions, 4 billion entries and 4 billion records of history. History comes on top.
+Measured: 48 to 158 bytes per item for the graph, or 22 to 37 for each item or basis, and 60 to 75 bytes more for the key and version. With 32-bit numbers, one graph is
+limited to about 700 million versions, 4 billion entries and 4 billion records of history. History comes on top.
 
-Changes run one after another, and reads between them. A dry run is an update that is undone from a list of changes.
+Small changes run one after another, and reads between them. A small dry run is an update that is undone from a list of changes. A large
+one is a plan that never takes effect.
 
 A compaction writes the current state as a new log, reads it back, and only then replaces the old one. Reads go on meanwhile.
 
@@ -192,8 +223,9 @@ explanations, and machine-checked proofs of the algorithm.
 
 ## Open questions
 
-- **More than one core.** Only one works on each update. The steps of a large removal could be shared out. This is not designed yet.
-- **Large removals block other writes** while they run. They may have to be split without showing half of the result.
+- **Many cores.** Plans were 1.6 to 1.9 times faster on 2 cores than on 1. Nothing is known about more. Taking a plan over into the graph uses one core.
+- **Medium-sized changes** of just more than 100,000 steps are begun twice, once directly and once as a plan.
+- **Changes wait for a compaction.** The same method as for plans could avoid this.
 - **More than one server.** Uses that cross servers are not designed yet.
 - **Late bases in practice.** How frequent they are is a guess until there is real data.
 - **Aliases.** Two names for one item are connectivity in an undirected graph (`shared_is_connectivity`), as in Archipelago.
@@ -219,4 +251,5 @@ design. No difference in speed is expected.
    database. Met with PostgreSQL and FalkorDB, except for the smallest removals in one of three workloads (7 times faster than PostgreSQL). There, the
    network takes most of the time. A test with a real workload of a user is open.
 4. **History, compaction and erasure.** Done.
-5. **Next:** large removals without a pause, taking away a single basis, and a way to mark a new version as equivalent. Then replication.
+5. **Large changes without a pause, on many cores.** Done.
+6. **Next:** taking away a single basis, and a way to mark a new version as equivalent. Then replication.

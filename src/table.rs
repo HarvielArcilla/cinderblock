@@ -10,20 +10,41 @@ struct Slot {
 /// An open hash table that leaves the items to their owner, and stores only the hash
 /// and the number of each. Slots are in the order of the hashes, apart from what gets
 /// in the way, so the table can grow by any factor without looking at an item.
-pub(crate) struct Table {
+///
+/// It consists of parts that grow one at a time, so no single change takes long.
+pub(crate) struct Table(Vec<Part>);
+
+const PARTS: u32 = 256;
+
+impl Table {
+    pub fn new() -> Self {
+        Table((0..PARTS).map(|_| Part { slots: vec![Slot::default(); 4], len: 0 }).collect())
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.0.iter().map(|p| p.slots.capacity() * size_of::<Slot>()).sum()
+    }
+
+    pub fn get(&self, hash: u32, is: impl Fn(u32) -> bool) -> Option<u32> {
+        self.0[(hash % PARTS) as usize].get(hash, is)
+    }
+
+    /// Adds an item that is not there yet.
+    pub fn insert(&mut self, hash: u32, id: u32) {
+        self.0[(hash % PARTS) as usize].insert(hash, id);
+    }
+
+    pub fn remove(&mut self, hash: u32, is: impl Fn(u32) -> bool) -> Option<u32> {
+        self.0[(hash % PARTS) as usize].remove(hash, is)
+    }
+}
+
+struct Part {
     slots: Vec<Slot>,
     len: usize,
 }
 
-impl Table {
-    pub fn new() -> Self {
-        Table { slots: vec![Slot::default(); 16], len: 0 }
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<Slot>()
-    }
-
+impl Part {
     /// Where an item would be if nothing were in the way.
     fn home(&self, hash: u32) -> usize {
         ((hash as u64 * self.slots.len() as u64) >> 32) as usize
@@ -50,7 +71,7 @@ impl Table {
         }
     }
 
-    pub fn get(&self, hash: u32, is: impl Fn(u32) -> bool) -> Option<u32> {
+    fn get(&self, hash: u32, is: impl Fn(u32) -> bool) -> Option<u32> {
         self.slots[self.find(hash, is)].id.checked_sub(1)
     }
 
@@ -62,8 +83,7 @@ impl Table {
         self.slots[i] = slot;
     }
 
-    /// Adds an item that is not there yet.
-    pub fn insert(&mut self, hash: u32, id: u32) {
+    fn insert(&mut self, hash: u32, id: u32) {
         // Between 60 and 75 percent full.
         if (self.len + 1) * 4 > self.slots.len() * 3 {
             self.resize(self.slots.len() * 5 / 4);
@@ -77,7 +97,7 @@ impl Table {
         old.into_iter().filter(|s| s.id != 0).for_each(|s| self.put(s));
     }
 
-    pub fn remove(&mut self, hash: u32, is: impl Fn(u32) -> bool) -> Option<u32> {
+    fn remove(&mut self, hash: u32, is: impl Fn(u32) -> bool) -> Option<u32> {
         let mut hole = self.find(hash, is);
         let id = self.slots[hole].id.checked_sub(1)?;
         self.len -= 1;

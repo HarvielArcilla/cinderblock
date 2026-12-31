@@ -23,6 +23,7 @@ mod events;
 pub mod graph;
 mod lists;
 mod log;
+mod plan;
 mod protocol;
 pub mod server;
 mod table;

@@ -2,13 +2,17 @@
 //!
 //! There is no authentication or encryption. Listen only where every client is trusted.
 
+use crate::db::{Command, Done, Task};
+use crate::graph::{Graph, SMALL};
+use crate::plan::{Host, Plan};
 use crate::protocol::{array, error, int, parse, text, NOTHING, OK};
 use crate::{time, Db, Error};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// When a change is saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,8 +23,14 @@ pub enum Sync {
     EverySecond,
 }
 
-/// Commands from one client that run before others get a turn.
+/// Commands from one client that are read before the first one runs.
 const BATCH: usize = 1024;
+/// How long commands of one client run before others get a turn.
+const TURN: Duration = Duration::from_micros(500);
+/// Items whose names are written before others get a turn.
+const NAMES: usize = 4096;
+/// How much may have changed since a plan was made for it to take effect at once.
+const TOUCHED: usize = 500;
 /// The most lines of an explanation or a history.
 const LINES: usize = 1000;
 
@@ -31,6 +41,8 @@ pub struct Config {
     pub sync: Sync,
     /// How many milliseconds of the past `COMPACT` keeps. `None` for all.
     pub keep: Option<u64>,
+    /// How many cores work on a large change.
+    pub threads: usize,
 }
 
 #[derive(Default)]
@@ -48,9 +60,136 @@ struct Shared {
     /// Whoever changes the database holds this first, so that `COMPACT` can keep out changes
     /// while reads go on.
     writer: Mutex<()>,
+    /// Whoever compacts or makes a large change takes this before anything else.
+    large: Turn,
+    /// Clients that wait for the database.
+    waiting: AtomicUsize,
     saved: Mutex<Saved>,
     changed: Condvar,
     config: Config,
+}
+
+/// Lets one large change in at a time. Unlike with a lock, another thread can end it.
+#[derive(Default)]
+struct Turn {
+    taken: Mutex<bool>,
+    free: Condvar,
+}
+/// Ends the turn when it is dropped.
+struct Mine(Arc<Shared>);
+impl Drop for Mine {
+    fn drop(&mut self) {
+        *self.0.large.taken.lock().unwrap() = false;
+        self.0.large.free.notify_one();
+    }
+}
+/// Also returns whether it had to wait.
+fn turn(shared: &Arc<Shared>) -> (Mine, bool) {
+    let mut taken = shared.large.taken.lock().unwrap();
+    let waits = *taken;
+    while *taken {
+        taken = shared.large.free.wait(taken).unwrap();
+    }
+    *taken = true;
+    (Mine(shared.clone()), waits)
+}
+
+/// The graph for a plan, which locks it only for a moment at a time.
+impl Host for Shared {
+    fn read<R>(&self, f: impl FnOnce(&Graph) -> R) -> R {
+        f(self.db.read().unwrap().graph())
+    }
+}
+
+/// What came of a change.
+struct Changed {
+    done: Done,
+    /// As long as this is held, items keep their numbers.
+    _mine: Option<Arc<Mine>>,
+}
+
+/// Makes a change that is too large for one step. Others can go on meanwhile: they see the
+/// graph as before the change until all of it takes effect at once.
+fn change_largely(shared: &Arc<Shared>, command: &Command) -> Result<Changed, Error> {
+    let (mine, waited) = turn(shared);
+    let mut tries = 0;
+    let (task, item, plan) = loop {
+        tries += 1;
+        // If others keep changing what the command is about, they have to wait.
+        let mut alone = (tries > 3).then(|| shared.writer.lock().unwrap());
+        let writer = alone.is_none().then(|| shared.writer.lock().unwrap());
+        let mut db = shared.db.write().unwrap();
+        // It was too large just now. After some time, that may be different.
+        let again = if waited || tries > 1 { db.try_change(command)? } else { None };
+        if let Some(done) = again {
+            db.write().unwrap_or_else(|e| stop(e));
+            shared.wrote(&db);
+            return Ok(Changed { done, _mine: Some(Arc::new(mine)) });
+        }
+        let task = db.resolve(command)?;
+        let request = db.request(&task)?;
+        db.graph_mut().save();
+        drop(db);
+        drop(writer);
+        let mut plan = Plan::new(&**shared, &request);
+        plan.run(&**shared, shared.config.threads);
+        if let Task::Remove { dry: true, .. } = task {
+            let old = shared.db.write().unwrap().graph_mut().saved.take();
+            drop(old);
+            let done = Done { item: None, void: plan.outcome().void, valid: Vec::new() };
+            return Ok(Changed { done, _mine: Some(Arc::new(mine)) });
+        }
+        let mut repairs = 0;
+        let made = loop {
+            let _writer = alone.is_none().then(|| shared.writer.lock().unwrap());
+            let mut db = shared.db.write().unwrap();
+            let old = db.graph_mut().saved.take().unwrap();
+            if old.touched() > TOUCHED && repairs < 5 {
+                repairs += 1;
+                db.graph_mut().save();
+                drop(db);
+                drop(_writer);
+                plan.repair(&**shared, &old);
+                continue;
+            }
+            plan.repair(db.graph(), &old);
+            match db.resolve(command) {
+                Ok(now) if now == task => {}
+                Ok(_) => break None,
+                Err(e) => return Err(e),
+            }
+            db.request(&task)?; // There must still be room.
+            db.begin();
+            let plan = db.graph_mut().attach(plan);
+            let item = db.finish(command, &task)?;
+            db.write().unwrap_or_else(|e| stop(e));
+            shared.wrote(&db);
+            break Some((item, plan));
+        };
+        alone.take();
+        if let Some((item, plan)) = made {
+            break (task, item, plan);
+        }
+    };
+    let mine = Arc::new(mine);
+    // The plan has taken effect. What is left can happen later.
+    let (rest, still_mine) = (plan.clone(), mine.clone());
+    std::thread::spawn(move || {
+        let shared = &still_mine.0;
+        for part in rest.parts() {
+            shared.db.write().unwrap().graph_mut().copy(part);
+            // Otherwise this thread could have the lock again before those that wait wake up.
+            let start = Instant::now();
+            while shared.waiting.load(Relaxed) > 0 && start.elapsed() < TURN {
+                std::thread::sleep(Duration::from_micros(10));
+            }
+        }
+        let last = shared.db.write().unwrap().graph_mut().detach();
+        drop((last, rest));
+    });
+    let out = plan.outcome();
+    let done = shared.db.read().unwrap().done(item, &task, out);
+    Ok(Changed { done, _mine: Some(mine) })
 }
 
 /// Ends the server. Memory no longer matches the disk, so going on would promise changes
@@ -89,12 +228,14 @@ impl Shared {
     }
 
     /// Reads go on while the new log is written, and stop only for the exchange.
-    fn compact(&self, keep: Option<u64>) -> io::Result<()> {
+    fn compact(self: &Arc<Shared>, keep: Option<u64>) -> io::Result<()> {
+        let _mine = turn(self);
         let _writer = self.writer.lock().unwrap();
         self.save();
         let new = self.db.read().unwrap().compacted(keep)?;
         let mut db = self.db.write().unwrap();
         let old = std::mem::replace(&mut *db, new);
+        db.graph_mut().small = SMALL;
         // From here on, the log on disk must be the new one.
         db.take_over().unwrap_or_else(|e| stop(e));
         self.wrote(&db);
@@ -106,10 +247,13 @@ impl Shared {
 }
 
 /// Serves clients until the process ends.
-pub fn serve(listener: TcpListener, db: Db, config: Config) -> io::Result<()> {
+pub fn serve(listener: TcpListener, mut db: Db, config: Config) -> io::Result<()> {
+    db.graph_mut().small = SMALL;
     let shared = Arc::new(Shared {
         db: RwLock::new(db),
         writer: Mutex::new(()),
+        large: Turn::default(),
+        waiting: AtomicUsize::new(0),
         saved: Mutex::default(),
         changed: Condvar::new(),
         config,
@@ -130,7 +274,7 @@ pub fn serve(listener: TcpListener, db: Db, config: Config) -> io::Result<()> {
     Ok(())
 }
 
-fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
+fn client(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (mut input, mut start, mut end) = (vec![0; 1 << 16], 0, 0);
     let (mut args, mut out) = (Vec::new(), Vec::new());
@@ -164,19 +308,47 @@ fn client(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
             let this = kind(&commands[at]);
             let run = commands[at..].iter().take_while(|c| kind(c) == this).count();
             let these = &commands[at..at + run];
-            match this {
-                0 => {
-                    let db = shared.db.read().unwrap();
-                    these.iter().for_each(|c| query(&db, &input, c, &mut out));
+            let mut ran = 0;
+            while ran < run {
+                let start = Instant::now();
+                let these = &these[ran..];
+                let on = |i: &usize| *i == 0 || start.elapsed() < TURN;
+                match this {
+                    0 => {
+                        shared.waiting.fetch_add(1, Relaxed);
+                        let db = shared.db.read().unwrap();
+                        shared.waiting.fetch_sub(1, Relaxed);
+                        let slow = (0..these.len()).take_while(on).find(|&i| {
+                            ran += 1;
+                            !query(&db, &input, &these[i], &mut out)
+                        });
+                        drop(db);
+                        if let Some(i) = slow {
+                            uses(shared, &input, &these[i], &mut out);
+                        }
+                    }
+                    1 => {
+                        let writer = shared.writer.lock().unwrap();
+                        shared.waiting.fetch_add(1, Relaxed);
+                        let mut db = shared.db.write().unwrap();
+                        shared.waiting.fetch_sub(1, Relaxed);
+                        let large = (0..these.len()).take_while(on).find(|&i| {
+                            ran += 1;
+                            !change(&mut db, &input, &these[i], &mut out)
+                        });
+                        db.write().unwrap_or_else(|e| stop(e));
+                        shared.wrote(&db);
+                        drop(db);
+                        drop(writer);
+                        if let Some(i) = large {
+                            large_change(shared, &input, &these[i], &mut out);
+                        }
+                    }
+                    _ => {
+                        ran += 1;
+                        compact(shared, &input, &these[0], &mut out);
+                    }
                 }
-                1 => {
-                    let _writer = shared.writer.lock().unwrap();
-                    let mut db = shared.db.write().unwrap();
-                    these.iter().for_each(|c| change(&mut db, &input, c, &mut out));
-                    db.write().unwrap_or_else(|e| stop(e));
-                    shared.wrote(&db);
-                }
-                _ => these.iter().for_each(|c| compact(shared, &input, c, &mut out)),
             }
             // Also after a read, as what it saw may not be saved yet.
             if shared.config.sync == Sync::Always {
@@ -218,111 +390,183 @@ fn is(word: &str, what: &str) -> bool {
     word.eq_ignore_ascii_case(what)
 }
 
-fn change(db: &mut Db, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) {
-    if let Err(e) = try_change(db, input, command, out) {
-        if let Some(Error::Io(e)) = &e {
-            stop(e);
+/// Says why a change was not made. `None` stands for wrong arguments.
+fn refuse(e: Option<Error>, out: &mut Vec<u8>) {
+    match e {
+        Some(Error::Io(e)) => stop(e),
+        Some(e) => error(out, e),
+        None => error(out, "wrong arguments"),
+    }
+}
+
+/// Runs a command that changes something. Returns `false` if it is too large, and nothing has
+/// happened.
+fn change(db: &mut Db, input: &[u8], words: &[Range<usize>], out: &mut Vec<u8>) -> bool {
+    if input[words[0].clone()].eq_ignore_ascii_case(b"EXPECT") {
+        match expect(db, input, words) {
+            Ok(new) => int(out, new),
+            Err(e) => refuse(e, out),
         }
-        match e {
-            Some(e) => error(out, e),
-            None => error(out, "wrong arguments"),
+        return true;
+    }
+    let Some((command, count)) = read_change(input, words) else {
+        refuse(None, out);
+        return true;
+    };
+    match db.try_change(&command) {
+        Err(e) => refuse(Some(e), out),
+        Ok(None) => return false,
+        Ok(Some(done)) if count => int(out, done.void.len() as u64),
+        Ok(Some(done)) => {
+            if let Command::Add { .. } = command {
+                array(out, 3);
+                text(out, &db.text(done.item.unwrap()));
+                db.reply(out, &done.void);
+                db.reply(out, &done.valid);
+            } else {
+                db.reply(out, if done.void.is_empty() { &done.valid } else { &done.void });
+            }
+        }
+    }
+    true
+}
+
+fn large_change(shared: &Arc<Shared>, input: &[u8], words: &[Range<usize>], out: &mut Vec<u8>) {
+    let (command, count) = read_change(input, words).unwrap();
+    match change_largely(shared, &command) {
+        Err(e) => refuse(Some(e), out),
+        Ok(Changed { done, .. }) if count => int(out, done.void.len() as u64),
+        Ok(Changed { done, _mine }) => {
+            if let Command::Add { .. } = command {
+                array(out, 3);
+                text(out, &shared.db.read().unwrap().text(done.item.unwrap()));
+                names(shared, out, &done.void);
+                names(shared, out, &done.valid);
+            } else {
+                names(shared, out, if done.void.is_empty() { &done.valid } else { &done.void });
+            }
         }
     }
 }
 
-/// `None` as an error stands for wrong arguments.
-fn try_change(
-    db: &mut Db,
-    input: &[u8],
-    command: &[Range<usize>],
-    out: &mut Vec<u8>,
-) -> Result<(), Option<Error>> {
+/// Writes the texts of many items as an array.
+fn names(shared: &Shared, out: &mut Vec<u8>, items: &[u32]) {
+    array(out, items.len());
+    let some = |items: &[u32], out: &mut Vec<u8>| {
+        for part in items.chunks(NAMES) {
+            shared.db.read().unwrap().reply_part(out, part);
+        }
+    };
+    let threads = shared.config.threads.min(items.len() / NAMES);
+    if threads < 2 {
+        return some(items, out);
+    }
+    std::thread::scope(|scope| {
+        let parts = items.chunks(items.len().div_ceil(threads)).map(|part| {
+            scope.spawn(move || {
+                let mut out = Vec::new();
+                some(part, &mut out);
+                out
+            })
+        });
+        let parts: Vec<_> = parts.collect();
+        for part in parts {
+            out.extend(part.join().unwrap());
+        }
+    });
+}
+
+/// `USES`, which can have a long answer.
+fn uses(shared: &Shared, input: &[u8], words: &[Range<usize>], out: &mut Vec<u8>) {
+    let item = std::str::from_utf8(&input[words[1].clone()]).unwrap_or_default();
+    let begin = out.len();
+    'again: loop {
+        out.truncate(begin);
+        let db = shared.db.read().unwrap();
+        let (users, generation) = (db.users(item), db.generation);
+        drop(db);
+        let mut users = match users {
+            Ok(users) => users,
+            Err(e) => return error(out, e),
+        };
+        users.sort_unstable();
+        users.dedup();
+        array(out, users.len());
+        for part in users.chunks(NAMES) {
+            let db = shared.db.read().unwrap();
+            if db.generation != generation {
+                continue 'again; // Items have other numbers now.
+            }
+            db.reply_part(out, part);
+        }
+        return;
+    }
+}
+
+/// Returns how many items are new. `None` as an error stands for wrong arguments.
+fn expect(db: &mut Db, input: &[u8], command: &[Range<usize>]) -> Result<u64, Option<Error>> {
+    let items = words(input, command).filter(|w| !w.is_empty()).ok_or(None)?;
+    let mut new = 0;
+    for item in items {
+        new += db.expect(item).map_err(Some)? as u64;
+    }
+    Ok(new)
+}
+
+/// Reads a command that changes something, and whether only a number is wanted. `None` if it is
+/// wrong.
+fn read_change<'a>(input: &'a [u8], command: &[Range<usize>]) -> Option<(Command<'a>, bool)> {
     let name = input[command[0].clone()].to_ascii_uppercase();
     if name == b"ADD" {
         // Content can be any bytes.
-        let mut rest = &command[1..];
-        let mut next = |n: usize| {
-            let (these, more) = rest.split_at_checked(n)?;
-            rest = more;
-            Some(these.iter().map(|r| &input[r.clone()]).collect::<Vec<_>>())
-        };
-        let key = std::str::from_utf8(next(1).ok_or(None)?[0]).map_err(|_| None)?;
-        let mut value = None;
-        let mut inputs = Vec::new();
-        while let Some(word) = next(1) {
-            if word[0].eq_ignore_ascii_case(b"VALUE") && value.is_none() {
-                value = Some(next(1).ok_or(None)?[0]);
-            } else if word[0].eq_ignore_ascii_case(b"BASED") {
-                if !next(1).ok_or(None)?[0].eq_ignore_ascii_case(b"ON") {
-                    return Err(None);
-                }
-                while let Some(i) = next(1) {
-                    inputs.push(std::str::from_utf8(i[0]).map_err(|_| None)?);
-                }
-                if inputs.is_empty() {
-                    return Err(None);
-                }
+        let word = |r: &Range<usize>| &input[r.clone()];
+        let string = |r: &Range<usize>| std::str::from_utf8(word(r)).ok();
+        let (mut value, mut inputs) = (None, Vec::new());
+        let [_, key, rest @ ..] = command else { return None };
+        let mut rest = rest;
+        while let [first, second, more @ ..] = rest {
+            if word(first).eq_ignore_ascii_case(b"VALUE") && value.is_none() {
+                value = Some(word(second));
+                rest = more;
+            } else if word(first).eq_ignore_ascii_case(b"BASED")
+                && word(second).eq_ignore_ascii_case(b"ON")
+                && !more.is_empty()
+            {
+                inputs = more.iter().map(string).collect::<Option<_>>()?;
+                rest = &[];
             } else {
-                return Err(None);
+                return None;
             }
         }
-        let (item, void, valid) = db.add_item(key, value, &inputs).map_err(Some)?;
-        array(out, 3);
-        text(out, &db.text(item));
-        db.reply(out, &void);
-        db.reply(out, &valid);
-        return Ok(());
+        let command = Command::Add { key: string(key)?, value, inputs };
+        return rest.is_empty().then_some((command, false));
     }
-    let words = words(input, command).ok_or(None)?;
-    let mut items = &words[..];
+    let mut items = words(input, command)?;
     if name == b"ERASE" {
-        let [item] = items else { return Err(None) };
-        texts(out, &db.erase(item).map_err(Some)?);
-        return Ok(());
+        let [key] = items[..] else { return None };
+        return Some((Command::Erase { key }, false));
     }
     if name == b"RESTORE" {
-        if items.is_empty() {
-            return Err(None);
-        }
-        let valid = db.restore_items(items).map_err(Some)?;
-        db.reply(out, &valid);
-        return Ok(());
+        return (!items.is_empty()).then_some((Command::Restore { items }, false));
     }
-    if name == b"EXPECT" {
-        let mut new = 0;
-        for item in items {
-            new += db.expect(item).map_err(Some)? as u64;
-        }
-        if items.is_empty() {
-            return Err(None);
-        }
-        int(out, new);
-        return Ok(());
-    }
-    let mut count = false;
-    let mut dry = false;
+    let (mut count, mut dry) = (false, false);
     loop {
-        match items {
-            [more @ .., last] if is(last, "COUNT") && !count => (items, count) = (more, true),
-            [more @ .., a, b] if is(a, "DRY") && is(b, "RUN") && !dry => {
-                (items, dry) = (more, true)
+        match &items[..] {
+            [.., last] if is(last, "COUNT") && !count => {
+                items.pop();
+                count = true;
+            }
+            [.., a, b] if is(a, "DRY") && is(b, "RUN") && !dry => {
+                items.truncate(items.len() - 2);
+                dry = true;
             }
             _ => break,
         }
     }
-    if items.is_empty() {
-        return Err(None);
-    }
-    if count {
-        int(out, db.remove_count(items, dry).map_err(Some)? as u64);
-    } else {
-        let void = db.remove_items(items, dry).map_err(Some)?;
-        db.reply(out, &void);
-    }
-    Ok(())
+    (!items.is_empty()).then_some((Command::Remove { items, dry }, count))
 }
 
-fn compact(shared: &Shared, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) {
+fn compact(shared: &Arc<Shared>, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) {
     let keep = match &words(input, command).unwrap_or_default()[..] {
         [] => shared.config.keep,
         [keep, length] if is(keep, "KEEP") => match (is(length, "ALL"), time::duration(length)) {
@@ -343,7 +587,9 @@ fn compact(shared: &Shared, input: &[u8], command: &[Range<usize>], out: &mut Ve
     }
 }
 
-fn query(db: &Db, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) {
+/// Runs a command that changes nothing. Returns `false` if it takes too long for one step, and
+/// nothing has happened.
+fn query(db: &Db, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) -> bool {
     let name = input[command[0].clone()].to_ascii_uppercase();
     let words = words(input, command).unwrap_or_default();
     // The last two words can give a time.
@@ -352,10 +598,8 @@ fn query(db: &Db, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) {
             match time::parse(t) {
                 Some(ms) => (more, Some((is(word, "SINCE"), ms))),
                 None => {
-                    return error(
-                        out,
-                        "times look like 2026-12-30, 2026-12-30T09:15:00Z or 1798622100250",
-                    )
+                    error(out, "times look like 2026-12-30, 2026-12-30T09:15:00Z or 1798622100250");
+                    return true;
                 }
             }
         }
@@ -387,7 +631,7 @@ fn query(db: &Db, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) {
         },
         (b"WHY", [item]) if since.is_none() => list(out, db.why(item, at, LINES)),
         (b"CHANGES", [item]) if at.is_none() => list(out, db.changes(item, since, LINES)),
-        (b"USES", [item]) if at.is_none() && since.is_none() => list(out, db.uses(item)),
+        (b"USES", [_]) if at.is_none() && since.is_none() => return false,
         (b"INFO", []) => {
             let lines: String = db.info().iter().map(|(k, v)| format!("{k}:{v}\r\n")).collect();
             text(out, &lines);
@@ -399,4 +643,5 @@ fn query(db: &Db, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) {
             error(out, format!("unknown command or wrong arguments: {name}"));
         }
     }
+    true
 }
