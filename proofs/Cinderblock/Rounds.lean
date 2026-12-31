@@ -325,6 +325,67 @@ theorem riseRounds_spec (G : List (Basis α)) (q : List α) (s : State α)
           · exact .inl ((mem _).2 (.inr hu))
           · exact .inl ((mem _).2 (.inl (mem_rising.2 ⟨hq, hu, b, hb, rfl, i⟩)))
 
+/-- Items become valid one after another, in any order. Each only needs a basis that holds. -/
+inductive Raises (G : List (Basis α)) : State α → State α → Prop
+  | done (s : State α) : Raises G s s
+  | step {s t : State α} (x : α) : x ∉ s.up → (∃ b, b ∈ G ∧ b.item = x ∧ s.intact b = true) →
+      Raises G (s.raise G x) t → Raises G s t
+
+/-- Whatever the order: once nothing is left that could become valid, the result is right. So an
+item can return at the moment in which it gets back an early basis, while others that need
+a new place wait. -/
+theorem any_order_returns {G : List (Basis α)} {s t : State α} (r : Raises G s t)
+    (based : ∀ x, x ∈ s.up → ∃ b, b ∈ G ∧ b.item = x ∧ s.early b = true)
+    (past : ∀ x, s.place x < s.clock)
+    (over : ∀ b, b ∈ G → t.intact b = true → b.item ∈ t.up) : Good G t := by
+  induction r with
+  | done s => exact ⟨based, over, past⟩
+  | @step s t x no basis _ ih =>
+    have mem : ∀ y, y ∈ (s.raise G x).up ↔ y = x ∨ y ∈ s.up := by simp [State.raise]
+    have pl : ∀ y, y ∈ s.up → (s.raise G x).place y = s.place y := fun y hy => by
+      simp [State.raise, show y ≠ x from fun e => no (e ▸ hy)]
+    refine ih (fun y hy => ?_) (fun y => ?_) over
+    · have keep : ∀ b, b ∈ G → b.item = y → s.early b = true →
+          (s.raise G x).place y = s.place y →
+          ∃ b, b ∈ G ∧ b.item = y ∧ (s.raise G x).early b = true := by
+        intro b hb e he same
+        refine ⟨b, hb, e, early_iff.2 fun p hp => ?_⟩
+        have := early_iff.1 he p hp
+        exact ⟨(mem p).2 (.inr this.1), by rw [pl p this.1, e, same]; exact e ▸ this.2⟩
+      rcases (mem y).1 hy with rfl | hy
+      · obtain ⟨b, hb, e, i⟩ := basis
+        by_cases new : s.place y = 0 ∨ s.count G y = 0
+        · have top : (s.raise G y).place y = s.clock := by simp [State.raise, new]
+          refine ⟨b, hb, e, early_iff.2 fun p hp => ?_⟩
+          have hp := intact_iff.1 i p hp
+          exact ⟨(mem p).2 (.inr hp), by rw [e, top, pl p hp]; exact past p⟩
+        · obtain ⟨c, hc, ec, he⟩ : ∃ b, b ∈ G ∧ b.item = y ∧ s.early b = true :=
+            Classical.byContradiction fun none => new (.inr (count_zero.2 fun b hb e =>
+              Bool.eq_false_iff.2 fun he => none ⟨b, hb, e, he⟩))
+          exact keep c hc ec he (by simp [State.raise, new])
+      · obtain ⟨b, hb, e, he⟩ := based y hy
+        exact keep b hb e he (pl y hy)
+    · have := past y
+      simp only [State.raise]
+      split <;> omega
+
+/-- An item with an early basis keeps its place. So its return changes no count of others but
+through the bases that hold again. -/
+theorem returns_to_its_place {G : List (Basis α)} {s : State α} {x : α} {b : Basis α} (hb : b ∈ G)
+    (e : b.item = x) (he : s.early b = true) (was : s.place x ≠ 0) :
+    (s.raise G x).place = s.place := by
+  have : s.count G x ≠ 0 := fun zero => by
+    rw [count_zero.1 zero b hb e] at he
+    cases he
+  funext y
+  simp only [State.raise]
+  split
+  · rename_i h
+    rcases h.2 with h | h
+    · exact (was h).elim
+    · exact (this h).elim
+  · rfl
+
 /-- Void items have no early bases between updates. So their count starts at zero. -/
 theorem void_counts_are_zero {G : List (Basis α)} {s : State α} (g : Good G s) {x : α}
     (h : x ∉ s.up) : s.count G x = 0 :=
@@ -359,6 +420,62 @@ theorem count_is_kept_on_return (G : List (Basis α)) (s : State α) {x y : α} 
         rw [o.1, o.2]
         exact h p hp
     rw [Bool.and_assoc, this]
+  · simp [e]
+
+/-- How many bases of an item hold, early or not. -/
+def State.holding (s : State α) (G : List (Basis α)) (x : α) : Nat :=
+  (G.filter fun b => b.item = x && s.intact b).length
+
+/-- When `x` becomes valid, the number of bases that hold goes up by one for each basis that uses
+`x` and holds now. -/
+theorem holding_goes_up (G : List (Basis α)) (s : State α) {x : α} (no : x ∉ s.up) (y : α) :
+    (s.raise G x).holding G y = s.holding G y +
+      (G.filter fun b => (b.item = y && (s.raise G x).intact b) && b.inputs.contains x).length := by
+  rw [State.holding, split_count _ fun b => b.inputs.contains x, State.holding]
+  congr 3
+  funext b
+  have mem : ∀ p, p ∈ (s.raise G x).up ↔ p = x ∨ p ∈ s.up := by simp [State.raise]
+  have : ((s.raise G x).intact b && !b.inputs.contains x) = s.intact b := by
+    rw [Bool.eq_iff_iff, Bool.and_eq_true, intact_iff, intact_iff]
+    simp only [Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not]
+    constructor
+    · rintro ⟨h, hx⟩ p hp
+      exact ((mem p).1 (h p hp)).resolve_left fun e => hx (e ▸ hp)
+    · exact fun h => ⟨fun p hp => (mem p).2 (.inr (h p hp)), fun hx => no (h x hx)⟩
+  rw [Bool.and_assoc, this]
+
+/-- No basis of a void item holds between updates. So the bases that it gains during an update are
+all that it has, and nobody has to look at the others. -/
+theorem gained_is_all {G : List (Basis α)} {s : State α} (g : Good G s) {x : α}
+    (h : x ∉ s.up) : s.holding G x = 0 := by
+  rw [State.holding, List.length_eq_zero_iff, List.filter_eq_nil_iff]
+  intro b hb he
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at he
+  exact h (he.1 ▸ g.closed b hb he.2)
+
+/-- At a new place, all bases that hold are early. So their number is the count of the item. -/
+theorem new_place_counts_all {G : List (Basis α)} {s : State α} (past : ∀ x, s.place x < s.clock)
+    {x : α} (no : x ∉ s.up) (new : s.place x = 0 ∨ s.count G x = 0) :
+    (s.raise G x).count G x = s.holding G x := by
+  have top : (s.raise G x).place x = s.clock := by simp [State.raise, new]
+  rw [State.count, State.holding]
+  congr 2
+  funext b
+  by_cases e : b.item = x
+  · have : (s.raise G x).early b = s.intact b := by
+      rw [Bool.eq_iff_iff, early_iff, intact_iff, e, top]
+      constructor
+      · intro h p hp
+        have ne : p ≠ x := fun e => by
+          have := (h p hp).2
+          rw [e, top] at this
+          exact Nat.lt_irrefl _ this
+        have := (h p hp).1
+        simpa [State.raise, ne] using this
+      · intro h p hp
+        have ne : p ≠ x := fun e => no (e ▸ h p hp)
+        exact ⟨by simp [State.raise, h p hp], by simpa [State.raise, ne] using past p⟩
+    rw [this]
   · simp [e]
 
 /-! ## Other changes during a plan -/

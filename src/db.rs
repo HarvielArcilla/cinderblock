@@ -326,12 +326,12 @@ impl Db {
             entry::REMOVE => {
                 let xs = r.list()?;
                 let xs = known(self, xs)?;
-                self.graph.update(&Request { take: xs, ..Request::default() });
+                self.graph.update(&Request { take: xs.into(), ..Request::default() });
             }
             entry::RESTORE => {
                 let xs = r.list()?;
                 let xs = known(self, xs)?;
-                self.graph.update(&Request { back: xs, ..Request::default() });
+                self.graph.update(&Request { back: xs.into(), ..Request::default() });
             }
             entry::ERASE => {
                 let k = r.u32()?;
@@ -339,7 +339,7 @@ impl Db {
                     return Err("unknown key".into());
                 }
                 let take = self.all_versions(k).to_vec();
-                self.graph.update(&Request { take, ..Request::default() });
+                self.graph.update(&Request { take: take.into(), ..Request::default() });
                 self.apply_erase(k);
             }
             _ => return Err("unknown kind of entry".into()),
@@ -498,19 +498,23 @@ impl Db {
     }
 
     /// What a task asks of the graph. Makes sure that there is room for all of it.
-    pub(crate) fn request(&mut self, task: &Task) -> Result<Request, Error> {
+    pub(crate) fn request<'a>(&mut self, task: &'a Task) -> Result<Request<'a>, Error> {
         let none = Request::default();
         self.graph.has_room(0)?;
         Ok(match task {
             Task::Remove { items, .. } | Task::Erase { items, .. } => {
-                Request { take: items.clone(), ..none }
+                Request { take: items.into(), ..none }
             }
-            Task::Restore { items } => Request { back: items.clone(), ..none },
+            Task::Restore { items } => Request { back: items.into(), ..none },
             Task::Add { content: Content::New, old, inputs } => {
                 // The new version comes once the old one is gone.
                 self.graph.has_room(4 * inputs.len() + 4)?;
                 self.graph.has_numbers()?;
-                Request { take: old.iter().copied().collect(), replaced: true, ..none }
+                Request {
+                    take: old.iter().copied().collect::<Vec<_>>().into(),
+                    replaced: true,
+                    ..none
+                }
             }
             Task::Add { old, inputs, .. } => {
                 let x = old.unwrap();
@@ -518,7 +522,7 @@ impl Db {
                     true => SOURCE,
                     false => self.graph.basis(x, &mut inputs.clone())?,
                 };
-                Request { new: Some((x, basis)), back: vec![x], ..none }
+                Request { new: Some((x, basis)), back: vec![x].into(), ..none }
             }
         })
     }

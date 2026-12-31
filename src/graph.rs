@@ -17,6 +17,7 @@ use crate::events::{Chain, Event, Events, Kind};
 use crate::lists::{List, Lists};
 use crate::plan::{Plan, Saved};
 use crate::table::Table;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -59,12 +60,10 @@ pub(crate) struct Item {
 /// What is only needed of an item that becomes valid or void.
 #[derive(Clone, Copy, Default)]
 struct Links {
-    /// Items and sets that it is based on.
-    bases: List,
     /// Items based on it alone, and sets that contain it.
     uses: List,
-    /// What happened to it. Empty for as long as that is only one thing: it became a source, or got
-    /// all its bases within a millisecond, and was valid at once. `place` says when.
+    /// What happened to it. If it became a source, or got all its bases within a millisecond, and was
+    /// valid at once, that is not stored, as `place` says when. See `born`.
     events: Chain,
 }
 
@@ -75,18 +74,79 @@ struct Set {
     /// How many of its members are not valid.
     missing: u32,
     /// Items based on it.
-    uses: List,
+    uses: Users,
+}
+
+/// Most sets are a basis of one item, which is stored right here. Otherwise, this tells which of
+/// `Graph::many` has the items. So a set takes 16 bytes.
+#[derive(Clone, Copy)]
+struct Users(u32);
+const MANY: u32 = 1 << 31;
+
+impl Default for Users {
+    fn default() -> Users {
+        Users(u32::MAX)
+    }
+}
+
+impl Users {
+    #[inline(always)]
+    fn get<'a>(&'a self, many: &'a [List], lists: &'a Lists) -> &'a [u32] {
+        match self.0 {
+            u32::MAX => &[],
+            x if x & MANY == 0 => std::slice::from_ref(&self.0),
+            i => lists.get(&many[(i ^ MANY) as usize]),
+        }
+    }
+
+    /// Numbers that one more may take.
+    fn growth(self, many: &[List]) -> usize {
+        match self.0 {
+            u32::MAX => 0,
+            x if x & MANY == 0 => 2,
+            i => many[(i ^ MANY) as usize].growth(),
+        }
+    }
+
+    fn len(self, many: &[List]) -> usize {
+        match self.0 {
+            u32::MAX => 0,
+            x if x & MANY == 0 => 1,
+            i => many[(i ^ MANY) as usize].len(),
+        }
+    }
+
+    fn push(&mut self, many: &mut Vec<List>, lists: &mut Lists, x: u32) {
+        if self.0 == u32::MAX {
+            self.0 = x;
+            return;
+        }
+        if self.0 & MANY == 0 {
+            many.push(List::default());
+            lists.push(many.last_mut().unwrap(), self.0);
+            self.0 = MANY | (many.len() - 1) as u32;
+        }
+        lists.push(&mut many[(self.0 ^ MANY) as usize], x);
+    }
+
+    /// Drops the last one.
+    fn pop(&mut self, many: &mut [List], lists: &mut Lists) {
+        match self.0 & MANY {
+            0 => self.0 = u32::MAX,
+            _ => lists.pop(&mut many[(self.0 ^ MANY) as usize]),
+        }
+    }
 }
 
 /// What a user wants to change.
 #[derive(Clone, Default, Debug, PartialEq)]
-pub(crate) struct Request {
+pub(crate) struct Request<'a> {
     /// Items to remove.
-    pub take: Vec<u32>,
+    pub take: Cow<'a, [u32]>,
     /// Whether they are replaced by something newer.
     pub replaced: bool,
     /// Removed items to restore.
-    pub back: Vec<u32>,
+    pub back: Cow<'a, [u32]>,
     /// An item, and another basis for it. Not together with `take`.
     pub new: Option<(u32, u32)>,
 }
@@ -98,21 +158,58 @@ pub(crate) struct Outcome {
     pub valid: Vec<u32>,
 }
 
-/// Reused from one update to the next.
+/// The work of one update. Its lists are reused by the next.
 #[derive(Default)]
 struct Work {
-    /// What became void, in rounds that end at `ends`.
+    /// What became void, in rounds.
     down: Vec<u32>,
-    ends: Vec<usize>,
-    /// What became valid, as it was before, and in which round.
-    up: Vec<(u32, Item, u32)>,
-    round: Vec<(u32, Item)>,
+    /// What became valid.
+    up: Vec<u32>,
+    /// The same without what was only void for a moment, if `record`.
+    fresh: Vec<u32>,
+    /// What became valid, but nobody was told yet.
+    back: Vec<u32>,
+    /// What may have a basis that holds.
     look: Vec<u32>,
-    next: Vec<u32>,
     /// What to put back if the update is taken back, last first.
     items: Vec<(u32, Item)>,
     /// Sets, with their numbers of missing members and places.
     sets: Vec<(u32, u32, u64)>,
+    chains: Vec<(u32, Chain)>,
+    /// How many items were only void for a moment, if `record`.
+    brief: usize,
+    /// Whether to write history.
+    record: bool,
+    /// The events before the update.
+    first: (usize, usize),
+    /// No more steps than this in total.
+    limit: u64,
+}
+
+impl Work {
+    fn clear(&mut self) {
+        for l in [&mut self.down, &mut self.up, &mut self.fresh, &mut self.back, &mut self.look] {
+            l.clear();
+        }
+        self.items.clear();
+        self.sets.clear();
+        self.chains.clear();
+        self.brief = 0;
+    }
+
+    /// Notes that `x` is valid and was not before the update. Without items that became void, that is
+    /// all of `up`.
+    fn fresh(&mut self, x: u32) {
+        if !self.down.is_empty() {
+            self.fresh.push(x);
+        }
+    }
+
+    fn keep_chain<const UNDO: bool>(&mut self, x: u32, links: &[Links]) {
+        if UNDO {
+            self.chains.push((x, links[x as usize].events));
+        }
+    }
 }
 
 /// What is known about an item at some time.
@@ -132,7 +229,16 @@ pub struct Graph {
     sets: Vec<Set>,
     /// The members of each set.
     members: Vec<List>,
+    /// Who uses an item or a set. This is what updates follow.
     lists: Lists,
+    /// Who uses the sets that are a basis of several items.
+    many: Vec<List>,
+    /// What each item is based on: items and sets.
+    bases_of: Vec<List>,
+    /// The bases of items and the members of sets.
+    rest: Lists,
+    /// Which items are valid, as one bit for each.
+    bits: Vec<u64>,
     /// Finds sets by their members.
     known: Table,
     events: Events,
@@ -142,7 +248,9 @@ pub struct Graph {
     start: u64,
     /// First and last time of updates that took more times than a millisecond has.
     long: Vec<(u64, u64)>,
-    work: Work,
+    work: Option<Box<Work>>,
+    /// The last event about another basis.
+    last_basis: Event,
     /// What has changed since a plan began, as it was then.
     pub(crate) saved: Option<Saved>,
     /// A plan that has taken effect, but has not been copied to the graph in full.
@@ -169,12 +277,17 @@ impl Default for Graph {
             sets: Vec::new(),
             members: Vec::new(),
             lists: Lists::default(),
+            many: Vec::new(),
+            bases_of: Vec::new(),
+            rest: Lists::default(),
+            bits: Vec::new(),
             known: Table::new(),
             events: Events::default(),
             clock: 1,
             start: 1,
             long: Vec::new(),
-            work: Work::default(),
+            work: None,
+            last_basis: Event::new(0, Kind::Basis),
             saved: None,
             pending: None,
             threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
@@ -187,25 +300,57 @@ impl Default for Graph {
     }
 }
 
-/// Records that something happened to an item. `item` is as it was before.
-fn note(item: &Item, link: &mut Links, events: &mut Events, event: Event) {
+/// Records that an item became void, or valid at its old place. `item` is as it was before.
+#[inline(always)]
+fn note_flip(item: &Item, link: &mut Links, events: &mut Events, moment: u32) {
     if link.events.is_empty() && item.place != 0 {
-        // If this is about another basis, that one is in the list already.
-        let bases = link.bases.len() - (event.kind() == Kind::Basis) as usize;
-        for e in born(item, bases) {
-            events.push(&mut link.events, e);
-        }
+        link.events = Chain::open();
+    }
+    events.push_at(&mut link.events, moment);
+}
+
+/// Records that something happened to an item with this many bases. `item` is as it was before.
+#[inline(always)]
+fn note(item: &Item, link: &mut Links, bases: usize, events: &mut Events, event: Event) {
+    let lacks_first = link.events.is_open() || link.events.is_empty() && item.place != 0;
+    if lacks_first {
+        note_first(item, link, bases, events, event);
     }
     events.push(&mut link.events, event);
 }
 
-/// The first events of an item for which none are stored: it became valid at once, and got these
+/// The first events of an item are not stored as long as they can be told from its place and its
+/// bases. Before one of these changes, this stores them.
+fn note_first(item: &Item, link: &mut Links, bases: usize, events: &mut Events, event: Event) {
+    if !matches!(event.kind(), Kind::Rose | Kind::Moved | Kind::Basis | Kind::Source) {
+        if link.events.is_empty() {
+            link.events = Chain::open();
+        }
+        return;
+    }
+    let mut later: Vec<Event> = events.until(link.events, u64::MAX).collect();
+    later.reverse();
+    link.events = Chain::default();
+    // If this is about another basis, that one is in the list already.
+    let bases = bases - (event.kind() == Kind::Basis) as usize;
+    for e in born(item, bases).chain(later) {
+        events.push(&mut link.events, e);
+    }
+}
+
+/// The first events of an item for which they are not stored: it became valid at once, and got these
 /// bases in that millisecond.
 fn born(item: &Item, bases: usize) -> impl DoubleEndedIterator<Item = Event> + use<> {
     let place = item.place;
     let first = Event::new(place, if item.source { Kind::BornSource } else { Kind::BornBasis });
     let more = if item.source { 0 } else { bases.saturating_sub(1) };
     std::iter::once(first).chain((0..more).map(move |_| Event::new(place, Kind::Basis)))
+}
+
+#[inline(always)]
+fn set_bit(bits: &mut [u64], x: u32, to: bool) {
+    let word = &mut bits[x as usize / 64];
+    *word = *word & !(1 << (x % 64)) | (to as u64) << (x % 64);
 }
 
 fn hash(members: &[u32]) -> u32 {
@@ -240,6 +385,9 @@ impl Graph {
 
     /// Whether the item is a source or has a basis that holds.
     pub fn is_valid(&self, x: u32) -> bool {
+        if self.pending.is_none() {
+            return self.bits[x as usize / 64] >> (x % 64) & 1 != 0;
+        }
         self.item(x).valid
     }
 
@@ -260,6 +408,9 @@ impl Graph {
             + self.links.len() * size_of::<Links>()
             + self.sets.len() * size_of::<Set>()
             + self.members.len() * size_of::<List>()
+            + (self.bases_of.len() + self.many.len()) * size_of::<List>()
+            + self.rest.bytes()
+            + 8 * self.bits.len()
             + self.lists.bytes()
             + self.known.bytes()
             + self.events.bytes()
@@ -317,7 +468,15 @@ impl Graph {
     /// `valid` whether it is valid now.
     fn note_new(&mut self, x: u32, old: &Item, basis: u32, valid: bool) {
         let kind = if basis == SOURCE { Kind::Source } else { Kind::Basis };
-        let event = Event::new(self.tick(), kind);
+        let mut event = Event::new(self.tick(), kind);
+        // Times within a millisecond only matter for the order in which things happen to an item.
+        let last = self.last_basis;
+        let same = Graph::ms(last.time()) == Graph::ms(event.time());
+        if basis != SOURCE && same && self.last_change(x) <= last.time() {
+            event = last;
+        } else if basis != SOURCE {
+            self.last_basis = event;
+        }
         if self.links[x as usize].events.is_empty() {
             let first = old.place == 0 && valid;
             let same = Graph::ms(old.place) == Graph::ms(event.time());
@@ -331,8 +490,8 @@ impl Graph {
     /// Makes sure that whatever happens in one update can be recorded, as it cannot stop
     /// halfway. No item gets more than five events, and one for each basis if none was stored.
     pub(crate) fn has_room(&self, numbers: usize) -> Result<(), Full> {
-        let events = self.events.len() + 5 * (self.items.len() + 1) + self.lists.len();
-        if events > self.limit || self.lists.len() + numbers > self.limit {
+        let events = self.events.len() + 5 * (self.items.len() + 1) + self.rest.len();
+        if events > self.limit || self.lists.len().max(self.rest.len()) + numbers > self.limit {
             return Err(Full);
         }
         Ok(())
@@ -358,15 +517,24 @@ impl Graph {
 
     /// `item` is as it was before the event.
     fn note(&mut self, x: u32, item: &Item, event: Event) {
-        note(item, &mut self.links[x as usize], &mut self.events, event);
+        let bases = self.bases_of[x as usize].len();
+        note(item, &mut self.links[x as usize], bases, &mut self.events, event);
     }
 
     /// Adds an item that is not based on anything yet. It is void.
     pub fn add_item(&mut self) -> Result<u32, Full> {
         let x = u32::try_from(self.items.len()).ok().filter(|&x| x < SET).ok_or(Full)?;
+        self.new_bit(false);
         self.items.push(Item::default());
         self.links.push(Links::default());
+        self.bases_of.push(List::default());
         Ok(x)
+    }
+
+    /// Makes room for one more item in `bits`. Call this before it is added to `items`.
+    fn new_bit(&mut self, valid: bool) {
+        self.bits.resize(self.items.len() / 64 + 1, 0);
+        set_bit(&mut self.bits, self.items.len() as u32, valid);
     }
 
     /// Makes the item a source. Returns what became valid.
@@ -388,7 +556,7 @@ impl Graph {
         inputs.dedup();
         let grow = |x: u32| self.links[x as usize].uses.growth() + 2;
         let numbers = inputs.iter().map(|&i| grow(i)).sum::<usize>()
-            + self.links[x as usize].bases.growth()
+            + self.bases_of[x as usize].growth()
             + inputs.len();
         self.has_room(numbers)?;
         if let [one] = inputs[..] {
@@ -396,7 +564,7 @@ impl Graph {
         }
         match self.find_set(inputs) {
             Some(s) => {
-                self.has_room(numbers + self.sets[s as usize].uses.growth())?;
+                self.has_room(numbers + self.sets[s as usize].uses.growth(&self.many))?;
                 Ok(SET | s)
             }
             None => Ok(SET | self.new_set(inputs)?),
@@ -406,7 +574,7 @@ impl Graph {
     fn has_basis(&self, x: u32, basis: u32) -> bool {
         match basis {
             SOURCE => self.items[x as usize].source,
-            _ => self.lists.get(&self.links[x as usize].bases).contains(&basis),
+            _ => self.rest.get(&self.bases_of[x as usize]).contains(&basis),
         }
     }
 
@@ -417,10 +585,11 @@ impl Graph {
             self.items[x as usize].source = true;
             return;
         }
-        self.lists.push(&mut self.links[x as usize].bases, basis);
+        self.rest.push(&mut self.bases_of[x as usize], basis);
         if basis & SET != 0 {
             self.save_set(basis ^ SET);
-            self.lists.push(&mut self.sets[(basis ^ SET) as usize].uses, x);
+            let uses = &mut self.sets[(basis ^ SET) as usize].uses;
+            uses.push(&mut self.many, &mut self.lists, x);
         } else {
             self.save_item(basis);
             self.lists.push(&mut self.links[basis as usize].uses, x);
@@ -433,16 +602,17 @@ impl Graph {
             self.items[x as usize].source = false;
             return;
         }
-        self.lists.pop(&mut self.links[x as usize].bases);
+        self.rest.pop(&mut self.bases_of[x as usize]);
         if basis & SET != 0 {
-            self.lists.pop(&mut self.sets[(basis ^ SET) as usize].uses);
+            let uses = &mut self.sets[(basis ^ SET) as usize].uses;
+            uses.pop(&mut self.many, &mut self.lists);
         } else {
             self.lists.pop(&mut self.links[basis as usize].uses);
         }
     }
 
     fn find_set(&self, members: &[u32]) -> Option<u32> {
-        self.known.get(hash(members), |s| self.lists.get(&self.members[s as usize]) == members)
+        self.known.get(hash(members), |s| self.rest.get(&self.members[s as usize]) == members)
     }
 
     fn new_set(&mut self, members: &[u32]) -> Result<u32, Full> {
@@ -451,7 +621,7 @@ impl Graph {
             self.settle(m);
             self.save_item(m);
         }
-        let list = self.lists.exact(members);
+        let list = self.rest.exact(members);
         let mut set = Set { place: self.latest(members), ..Set::default() };
         for &m in members {
             self.lists.push(&mut self.links[m as usize].uses, SET | s);
@@ -532,14 +702,14 @@ impl Graph {
     }
 
     fn attempt(&mut self, request: &Request, dry: bool) -> Option<Outcome> {
-        let mut work = std::mem::take(&mut self.work);
+        let mut work = self.work.take().unwrap_or_default();
         let undo = dry || self.small != u64::MAX || self.saved.is_some();
         let out = match (self.pending.is_some(), undo) {
             (false, false) => self.attempt_with::<false, false>(&mut work, request, dry),
             (false, true) => self.attempt_with::<false, true>(&mut work, request, dry),
             (true, _) => self.attempt_with::<true, true>(&mut work, request, dry),
         };
-        self.work = work;
+        self.work = Some(work);
         out
     }
 
@@ -551,15 +721,11 @@ impl Graph {
         request: &Request,
         dry: bool,
     ) -> Option<Outcome> {
-        let Work { down, ends, up, round, look, next, items, sets } = work;
-        down.clear();
-        ends.clear();
-        up.clear();
-        look.clear();
-        items.clear();
-        sets.clear();
-        let limit = self.steps.saturating_add(self.small);
-        let (mut taken, mut back) = (Vec::new(), Vec::new());
+        work.clear();
+        work.limit = self.steps.saturating_add(self.small);
+        work.record = !dry;
+        work.first = self.events.mark();
+        let clock = self.clock;
         let new = request.new.filter(|&(x, basis)| {
             self.settle(x);
             if basis != SOURCE {
@@ -570,61 +736,63 @@ impl Graph {
         let new = new.map(|(x, basis)| {
             let old = self.items[x as usize];
             self.link(x, basis);
-            if old.valid {
-                let place = if basis == SOURCE { Some(0) } else { self.holds(basis) };
-                if let Some(place) = place {
-                    items.push((x, old));
-                    let item = &mut self.items[x as usize];
-                    item.early += (place < old.place) as u32;
-                    item.late |= place >= old.place;
-                }
-            } else {
-                look.push(x);
+            let place = if basis == SOURCE { Some(0) } else { self.holds(basis) };
+            if work.record {
+                work.keep_chain::<UNDO>(x, &self.links);
+                let back = !old.removed || request.back.contains(&x);
+                self.note_new(x, &old, basis, old.valid || place.is_some() && back);
+            }
+            if !old.valid {
+                work.look.push(x);
+            } else if let Some(place) = place {
+                work.items.push((x, old));
+                let item = &mut self.items[x as usize];
+                item.early += (place < old.place) as u32;
+                item.late |= place >= old.place;
             }
             (x, basis, old)
         });
-        for &x in &request.take {
+        let kind = if request.replaced { Kind::Replaced } else { Kind::Removed };
+        for &x in request.take.iter() {
             self.settle(x);
             let old = self.items[x as usize];
             if !old.removed {
-                items.push((x, old));
-                taken.push((x, old));
+                if work.record {
+                    work.keep_chain::<UNDO>(x, &self.links);
+                    let event = Event::new(self.tick(), kind);
+                    self.note(x, &old, event);
+                }
+                work.items.push((x, old));
                 let item = &mut self.items[x as usize];
                 item.removed = true;
                 if item.valid {
                     item.early = 0;
-                    down.push(x);
+                    work.down.push(x);
                 }
             }
         }
-        for &x in &request.back {
+        for &x in request.back.iter() {
             self.settle(x);
             let old = self.items[x as usize];
             if old.removed {
-                items.push((x, old));
-                back.push((x, old));
+                if work.record {
+                    work.keep_chain::<UNDO>(x, &self.links);
+                    let event = Event::new(self.tick(), Kind::Restored);
+                    self.note(x, &old, event);
+                }
+                work.items.push((x, old));
                 self.items[x as usize].removed = false;
-                look.push(x);
+                work.look.push(x);
             }
         }
         // The rest happens after what the user did. There is one time for each round that makes items
         // void, and one for each item that becomes valid.
-        let start = self.clock + (taken.len() + back.len() + new.is_some() as usize) as u64;
-        let mut done = self.sink::<PENDING, UNDO>(down, ends, look, items, sets, limit);
-        let mut now = ends.len() as u32;
-        if done {
-            done = self
-                .rise::<PENDING, UNDO>(look, next, round, up, items, sets, start, &mut now, limit);
-        }
+        let asked = work.look.len();
+        let done = self.sink::<PENDING, UNDO>(work) && self.rise::<PENDING, UNDO>(work, asked);
+        let out = done.then(|| self.outcome(work));
         if !done || dry {
-            let out = done.then(|| self.outcome(down, up));
-            for (s, missing, place) in sets.drain(..).rev() {
-                let set = &mut self.sets[s as usize];
-                (set.missing, set.place) = (missing, place);
-            }
-            for (x, item) in items.drain(..).rev() {
-                self.items[x as usize] = item;
-            }
+            self.take_back(work, PENDING);
+            self.clock = clock;
             if let Some((x, basis, old)) = new {
                 self.unlink(x, basis);
                 self.items[x as usize] = old;
@@ -632,73 +800,60 @@ impl Graph {
             return out;
         }
         if let Some(saved) = &mut self.saved {
-            for &(x, item) in items.iter() {
+            for &(x, item) in work.items.iter() {
                 let link = &self.links[x as usize];
-                saved.item(x, item, link.uses.len(), link.bases.len());
+                saved.item(x, item, link.uses.len(), self.bases_of[x as usize].len());
             }
-            for &(s, missing, place) in sets.iter() {
-                let set = Set { missing, place, ..self.sets[s as usize] };
-                saved.set(s, set.missing, set.place, set.uses.len());
+            for &(s, missing, place) in work.sets.iter() {
+                saved.set(s, missing, place, self.sets[s as usize].uses.len(&self.many));
             }
         }
-        // Only now, everything is recorded.
-        if let Some((x, basis, old)) = new {
-            self.note_new(x, &old, basis, self.items[x as usize].valid);
-        }
-        let kind = if request.replaced { Kind::Replaced } else { Kind::Removed };
-        for (x, old) in taken {
-            let event = Event::new(self.tick(), kind);
-            self.note(x, &old, event);
-        }
-        for (x, old) in back {
-            let event = Event::new(self.tick(), Kind::Restored);
-            self.note(x, &old, event);
-        }
-        let out = self.outcome(down, up);
-        // Items that were only void for a moment have not become void for anyone who looks.
-        let brief: HashSet<u32> = match up.is_empty() || down.is_empty() {
-            true => HashSet::new(),
-            false => {
-                let up: HashSet<u32> = up.iter().map(|u| u.0).collect();
-                down.iter().copied().filter(|x| up.contains(x)).collect()
-            }
-        };
-        self.brief += brief.len() as u64;
-        let mut from = 0;
-        for (r, &end) in ends.iter().enumerate() {
-            for &x in &down[from..end] {
-                if brief.is_empty() || !brief.contains(&x) {
-                    let item = self.items[x as usize];
-                    self.note(x, &item, Event::new(start + r as u64, Kind::Fell));
-                }
-            }
-            from = end;
-        }
-        for &(x, old, r) in up.iter() {
-            let moved = self.items[x as usize].place != old.place;
-            self.note_rise(x, &old, moved, start + r as u64, brief.contains(&x));
-        }
-        self.valid = self.valid + up.len() - down.len();
-        self.clock = start + now as u64;
-        if items.capacity() + sets.capacity() > 1 << 20 {
+        self.brief += work.brief as u64;
+        self.valid = self.valid + work.up.len() - work.down.len();
+        if work.items.capacity() + work.sets.capacity() > 1 << 20 {
             // Memory for an exceptional update is not worth keeping.
             *work = Work::default();
         }
-        Some(out)
+        out
     }
 
-    fn outcome(&self, down: &[u32], up: &[(u32, Item, u32)]) -> Outcome {
-        if up.is_empty() {
-            return Outcome { void: down.to_vec(), valid: Vec::new() };
+    /// Puts everything back as it was before an update.
+    fn take_back(&mut self, work: &mut Work, pending: bool) {
+        for (s, missing, place) in work.sets.drain(..).rev() {
+            let set = &mut self.sets[s as usize];
+            (set.missing, set.place) = (missing, place);
         }
-        let fell: HashSet<u32> = down.iter().copied().collect();
-        Outcome {
-            void: down.iter().copied().filter(|&x| !self.items[x as usize].valid).collect(),
-            valid: up.iter().map(|u| u.0).filter(|x| !fell.contains(x)).collect(),
+        for (x, item) in work.items.drain(..).rev() {
+            self.items[x as usize] = item;
+            set_bit(&mut self.bits, x, item.valid);
+        }
+        for (x, chain) in work.chains.drain(..).rev() {
+            self.links[x as usize].events = chain;
+        }
+        if !pending {
+            // Otherwise, there can be events of the plan among them.
+            self.events.go_back(work.first);
         }
     }
 
-    /// Records that an item became valid. Lean: `places_change_only_on_rise`.
+    fn outcome(&self, work: &Work) -> Outcome {
+        let Work { down, up, .. } = work;
+        if up.is_empty() || down.is_empty() {
+            return Outcome { void: down.clone(), valid: up.clone() };
+        }
+        // Items that were only void for a moment have not become void for anyone who looks.
+        let valid = match work.record {
+            true => work.fresh.clone(),
+            false => {
+                let fell: HashSet<u32> = down.iter().copied().collect();
+                up.iter().copied().filter(|x| !fell.contains(x)).collect()
+            }
+        };
+        let void = down.iter().copied().filter(|&x| !self.items[x as usize].valid);
+        Outcome { void: void.collect(), valid }
+    }
+
+    /// Records that an item became valid, for a plan. Lean: `places_change_only_on_rise`.
     fn note_rise(&mut self, x: u32, old: &Item, moved: bool, time: u64, brief: bool) {
         let first = self.links[x as usize].events.is_empty() && old.place == 0;
         let kind = match (brief, moved) {
@@ -716,78 +871,72 @@ impl Graph {
         self.clock - 1
     }
 
-    /// Voids what has no early basis left, in rounds. The first is `down`. What may have
-    /// another basis goes to `look`. Returns whether this is within the limit of steps.
+    /// Voids what has no early basis left, in rounds. The first is `work.down`. What may have
+    /// another basis goes to `work.look`. Returns whether this is within the limit of steps.
     /// Lean: `sinkRounds`.
-    fn sink<const PENDING: bool, const UNDO: bool>(
-        &mut self,
-        down: &mut Vec<u32>,
-        ends: &mut Vec<usize>,
-        look: &mut Vec<u32>,
-        old_items: &mut Vec<(u32, Item)>,
-        old_sets: &mut Vec<(u32, u32, u64)>,
-        limit: u64,
-    ) -> bool {
+    fn sink<const PENDING: bool, const UNDO: bool>(&mut self, work: &mut Work) -> bool {
         /// A basis of `y`, with this place, no longer holds. Lean: `count_is_kept`.
         #[inline(always)]
-        fn lose<const UNDO: bool>(
-            items: &mut [Item],
-            old: &mut Vec<(u32, Item)>,
-            down: &mut Vec<u32>,
-            y: u32,
-            place: u64,
-        ) {
+        fn lose<const UNDO: bool>(items: &mut [Item], work: &mut Work, y: u32, place: u64) {
             let item = &mut items[y as usize];
             if item.valid && place < item.place && item.early > 0 {
                 if UNDO {
-                    old.push((y, *item));
+                    work.items.push((y, *item));
                 }
                 item.early -= 1;
                 if item.early == 0 {
-                    down.push(y);
+                    work.down.push(y);
                 }
             }
         }
         let mut at = 0;
-        while at < down.len() {
-            let end = down.len();
-            ends.push(end);
+        while at < work.down.len() {
+            let end = work.down.len();
+            let fell = Event::new(self.tick(), Kind::Fell);
+            let fell = if work.record { self.events.moment(fell) } else { 0 };
             while at < end {
-                let x = down[at];
+                let x = work.down[at];
                 at += 1;
                 if PENDING {
                     self.settle_uses(x);
                 }
-                let Graph { items, links, sets, lists, steps, .. } = self;
-                let item = &mut items[x as usize];
+                let Graph { items, links, sets, lists, many, steps, events, bits, .. } = self;
+                let (item, link) = (&mut items[x as usize], &mut links[x as usize]);
                 item.valid = false;
+                set_bit(bits, x, false);
                 if item.late && !item.removed {
-                    look.push(x);
+                    work.look.push(x);
+                }
+                if work.record {
+                    if UNDO {
+                        work.chains.push((x, link.events));
+                    }
+                    note_flip(item, link, events, fell);
                 }
                 let place = item.place;
-                let uses = lists.get(&links[x as usize].uses);
+                let uses = lists.get(&link.uses);
                 *steps += uses.len() as u64;
-                if *steps > limit {
+                if UNDO && *steps > work.limit {
                     return false;
                 }
                 for &u in uses {
                     if u & SET == 0 {
-                        lose::<UNDO>(items, old_items, down, u, place);
+                        lose::<UNDO>(items, work, u, place);
                         continue;
                     }
                     let set = &mut sets[(u ^ SET) as usize];
                     if UNDO {
-                        old_sets.push((u ^ SET, set.missing, set.place));
+                        work.sets.push((u ^ SET, set.missing, set.place));
                     }
                     set.missing += 1;
                     if set.missing == 1 {
-                        let uses = lists.get(&set.uses);
+                        let uses = set.uses.get(many, lists);
                         *steps += uses.len() as u64;
-                        if *steps > limit {
+                        if UNDO && *steps > work.limit {
                             return false;
                         }
                         for &y in uses {
-                            lose::<UNDO>(items, old_items, down, y, set.place);
+                            lose::<UNDO>(items, work, y, set.place);
                         }
                     }
                 }
@@ -796,136 +945,237 @@ impl Graph {
         true
     }
 
-    /// Makes valid what has a basis that holds, in rounds, starting from items that may have
-    /// one. So places are close to the least number of steps from sources, and fewer bases are
-    /// late than in other orders. Lean: `riseRounds`.
-    #[allow(clippy::too_many_arguments)]
+    /// Makes valid what has a basis that holds, starting from the items in `work.look`. An item
+    /// that gets back an early basis returns to its place at once. Others wait in `look` for a new
+    /// place, first come, first served, so that few bases are late. The first `asked` items are
+    /// those that the update is about. Lean: `any_order_returns`, `returns_to_its_place`.
     fn rise<const PENDING: bool, const UNDO: bool>(
         &mut self,
-        look: &mut Vec<u32>,
-        next: &mut Vec<u32>,
-        round: &mut Vec<(u32, Item)>,
-        up: &mut Vec<(u32, Item, u32)>,
-        old_items: &mut Vec<(u32, Item)>,
-        old_sets: &mut Vec<(u32, u32, u64)>,
-        start: u64,
-        now: &mut u32,
-        limit: u64,
+        work: &mut Work,
+        asked: usize,
     ) -> bool {
-        while !look.is_empty() {
-            // First, all items are looked at as things were before the round.
-            round.clear();
-            for x in look.drain(..) {
-                if PENDING {
-                    self.settle_bases(x);
-                }
-                let item = self.items[x as usize];
-                if item.valid || item.removed {
-                    continue;
-                }
-                if item.early > 0 {
-                    // It has got back an early basis. Lean: `count_is_kept_on_return`.
-                    round.push((x, Item { valid: true, ..item }));
-                    continue;
-                }
-                let bases = self.lists.get(&self.links[x as usize].bases);
-                self.steps += bases.len() as u64;
-                if self.steps > limit {
-                    return false;
-                }
-                let (mut holding, mut early) = (item.source as u32, item.source as u32);
-                for &b in bases {
-                    if let Some(place) = self.holds(b) {
-                        holding += 1;
-                        early += (place < item.place) as u32;
-                    }
-                }
-                if holding == 0 {
-                    if UNDO {
-                        old_items.push((x, item));
-                    }
-                    self.items[x as usize].late = false;
-                } else {
-                    // Its old place if it has an early basis there, otherwise a new one.
-                    let new = item.place == 0 || early == 0;
-                    let place = if new { 0 } else { item.place };
-                    let early = if new { holding } else { early };
-                    let late = holding != early;
-                    round.push((x, Item { valid: true, place, early, late, ..item }));
-                }
+        // These were removed or got another basis, so their early bases are not counted yet.
+        for i in 0..asked {
+            let x = work.look[i];
+            if PENDING {
+                self.settle_bases(x);
             }
-            if round.is_empty() {
-                break;
+            let old = self.items[x as usize];
+            if old.place == 0 || old.removed {
+                continue; // It needs a new place, or stays void.
             }
-            round.retain_mut(|(x, item)| {
-                let old = self.items[*x as usize];
-                if old.valid {
-                    return false; // It was in the round before.
-                }
-                if item.place == 0 {
-                    item.place = start + *now as u64;
-                }
-                if UNDO {
-                    old_items.push((*x, old));
-                }
-                up.push((*x, old, *now));
-                self.items[*x as usize] = *item;
-                *now += 1;
-                true
-            });
-            for &(x, Item { place, .. }) in round.iter() {
+            if UNDO {
+                work.items.push((x, old));
+            }
+            let (holding, early) = self.count(x, &old);
+            let item = &mut self.items[x as usize];
+            (item.early, item.late) = (early, holding != early);
+            if UNDO && self.steps > work.limit {
+                return false;
+            }
+        }
+        for &x in &work.look[..asked] {
+            let item = &mut self.items[x as usize];
+            if item.early > 0 && !item.valid {
+                item.valid = true;
+                set_bit(&mut self.bits, x, true);
+                work.back.push(x);
+            }
+        }
+        // Only of these, bases can hold that were not gained here.
+        let unknown = work.look.len();
+        let (mut looked, mut returned) = (0, None);
+        loop {
+            // The last one first, as what it needs is likely to be in the cache still.
+            while let Some(x) = work.back.pop() {
+                work.up.push(x);
                 if PENDING {
                     self.settle_uses(x);
                 }
-                let Graph { items, links, sets, lists, steps, .. } = self;
-                // A basis of `y`, with this place, holds again.
-                let mut gain = |y: u32, place: u64| {
-                    let item = &mut items[y as usize];
-                    if item.removed {
-                        return;
-                    }
-                    if UNDO {
-                        old_items.push((y, *item));
-                    }
-                    let early = place < item.place;
-                    if early {
-                        item.early += 1;
-                    } else {
-                        item.late = true;
-                    }
-                    if !item.valid && (!early || item.early == 1) {
-                        next.push(y);
-                    }
-                };
-                let uses = lists.get(&links[x as usize].uses);
-                *steps += uses.len() as u64;
-                if *steps > limit {
-                    next.clear();
-                    return false;
-                }
-                for &u in uses {
-                    if u & SET == 0 {
-                        gain(u, place);
-                        continue;
-                    }
-                    let set = &mut sets[(u ^ SET) as usize];
-                    if UNDO {
-                        old_sets.push((u ^ SET, set.missing, set.place));
-                    }
-                    set.missing -= 1;
-                    set.place = set.place.max(place); // Places never go back.
-                    if set.missing == 0 {
-                        let uses = lists.get(&set.uses);
-                        *steps += uses.len() as u64;
-                        if *steps > limit {
-                            next.clear();
+                if work.record {
+                    // All that return to their places do so at the same time.
+                    let (time, moment) = *returned.get_or_insert_with(|| {
+                        let time = self.tick();
+                        (time, self.events.moment(Event::new(time, Kind::Returned)))
+                    });
+                    if !UNDO && work.down.is_empty() {
+                        // Nothing became void in this update, which is what most do.
+                        let link = &mut self.links[x as usize];
+                        note_flip(&self.items[x as usize], link, &mut self.events, moment);
+                        if !self.spread::<UNDO>(work, x) {
                             return false;
                         }
-                        uses.iter().for_each(|&y| gain(y, set.place));
+                        continue;
+                    }
+                    let item = self.items[x as usize];
+                    self.record_rise::<UNDO>(work, x, &item, false, time);
+                }
+                if !self.spread::<UNDO>(work, x) {
+                    return false;
+                }
+            }
+            let Some(&x) = work.look.get(looked) else { return true };
+            looked += 1;
+            if PENDING {
+                if looked <= unknown {
+                    self.settle_bases(x);
+                }
+                self.settle_uses(x);
+            }
+            let old = self.items[x as usize];
+            if old.valid || old.removed {
+                continue;
+            }
+            // All others had no basis that holds, or they would have been valid. So what they gained is
+            // all they have. Lean: `gained_is_all`.
+            let (holding, early) =
+                if looked <= unknown { self.count(x, &old) } else { (old.early, 0) };
+            if UNDO && self.steps > work.limit {
+                return false;
+            }
+            if UNDO {
+                work.items.push((x, old));
+            }
+            if holding == 0 {
+                self.items[x as usize].late = false;
+                continue;
+            }
+            // Its old place if it has an early basis there, otherwise a new one.
+            let time = self.tick();
+            let new = old.place == 0 || early == 0;
+            let place = if new { time } else { old.place };
+            let early = if new { holding } else { early };
+            let late = holding != early;
+            self.items[x as usize] = Item { valid: true, place, early, late, ..old };
+            set_bit(&mut self.bits, x, true);
+            if work.record {
+                self.record_rise::<UNDO>(work, x, &old, new, time);
+            }
+            work.up.push(x);
+            if !self.spread::<UNDO>(work, x) {
+                return false;
+            }
+        }
+    }
+
+    /// How many bases of an item hold, and how many of them are early.
+    fn count(&mut self, x: u32, item: &Item) -> (u32, u32) {
+        let bases = self.rest.get(&self.bases_of[x as usize]);
+        let (mut holding, mut early) = (item.source as u32, item.source as u32);
+        for &b in bases {
+            if let Some(place) = self.holds(b) {
+                holding += 1;
+                early += (place < item.place) as u32;
+            }
+        }
+        self.steps += bases.len() as u64;
+        (holding, early)
+    }
+
+    /// Records that an item became valid. `old` has its last place.
+    #[inline(always)]
+    fn record_rise<const UNDO: bool>(
+        &mut self,
+        work: &mut Work,
+        x: u32,
+        old: &Item,
+        moved: bool,
+        time: u64,
+    ) {
+        let link = &mut self.links[x as usize];
+        if UNDO {
+            work.chains.push((x, link.events));
+        }
+        if link.events.is_empty() && old.place == 0 {
+            work.fresh(x);
+            return; // Its place says it all.
+        }
+        let new = Event::new(time, if moved { Kind::Moved } else { Kind::Returned });
+        if !work.down.is_empty() && self.events.takes_back(&mut link.events, work.first.0) {
+            // It was only void for a moment, so there is no record of that.
+            work.brief += 1;
+            if moved {
+                note(old, link, self.bases_of[x as usize].len(), &mut self.events, new);
+            }
+            return;
+        }
+        work.fresh(x);
+        if moved {
+            let rose = Event::new(time, Kind::Rose);
+            note(old, link, self.bases_of[x as usize].len(), &mut self.events, rose);
+        } else {
+            let moment = self.events.moment(new);
+            note_flip(old, link, &mut self.events, moment);
+        }
+    }
+
+    /// Tells what uses an item that it is valid again.
+    #[inline(always)]
+    fn spread<const UNDO: bool>(&mut self, work: &mut Work, x: u32) -> bool {
+        /// A basis of `y`, with this place, holds again. Lean: `count_is_kept_on_return`.
+        #[inline(always)]
+        fn gain<const UNDO: bool>(
+            items: &mut [Item],
+            bits: &mut [u64],
+            work: &mut Work,
+            y: u32,
+            place: u64,
+        ) {
+            let item = &mut items[y as usize];
+            if item.removed {
+                return;
+            }
+            if UNDO {
+                work.items.push((y, *item));
+            }
+            match (item.valid, place < item.place) {
+                (true, true) => item.early += 1,
+                (true, false) => item.late = true,
+                (false, true) => {
+                    // What it waited with is late.
+                    item.late |= item.early > 0;
+                    item.early = 1;
+                    item.valid = true;
+                    set_bit(bits, y, true);
+                    work.back.push(y);
+                }
+                (false, false) => {
+                    // While it waits, this counts all bases that hold.
+                    item.early += 1;
+                    if item.early == 1 {
+                        work.look.push(y);
                     }
                 }
             }
-            std::mem::swap(look, next);
+        }
+        let Graph { items, links, sets, lists, many, steps, bits, .. } = self;
+        let place = items[x as usize].place;
+        let uses = lists.get(&links[x as usize].uses);
+        *steps += uses.len() as u64;
+        if UNDO && *steps > work.limit {
+            return false;
+        }
+        for &u in uses {
+            if u & SET == 0 {
+                gain::<UNDO>(items, bits, work, u, place);
+                continue;
+            }
+            let set = &mut sets[(u ^ SET) as usize];
+            if UNDO {
+                work.sets.push((u ^ SET, set.missing, set.place));
+            }
+            set.missing -= 1;
+            set.place = set.place.max(place); // Places never go back.
+            if set.missing == 0 {
+                let uses = set.uses.get(many, lists);
+                *steps += uses.len() as u64;
+                if UNDO && *steps > work.limit {
+                    return false;
+                }
+                for &y in uses {
+                    gain::<UNDO>(items, bits, work, y, set.place);
+                }
+            }
         }
         true
     }
@@ -935,14 +1185,15 @@ impl Graph {
     pub(crate) fn save_item(&mut self, x: u32) {
         if let Some(saved) = &mut self.saved {
             let link = &self.links[x as usize];
-            saved.item(x, self.items[x as usize], link.uses.len(), link.bases.len());
+            let bases = self.bases_of[x as usize].len();
+            saved.item(x, self.items[x as usize], link.uses.len(), bases);
         }
     }
 
     fn save_set(&mut self, s: u32) {
         if let Some(saved) = &mut self.saved {
             let set = &self.sets[s as usize];
-            saved.set(s, set.missing, set.place, set.uses.len());
+            saved.set(s, set.missing, set.place, set.uses.len(&self.many));
         }
     }
 
@@ -984,7 +1235,7 @@ impl Graph {
 
     #[inline(always)]
     pub(crate) fn then_set_uses(&self, s: u32) -> &[u32] {
-        let all = self.lists.get(&self.sets[s as usize].uses);
+        let all = self.sets[s as usize].uses.get(&self.many, &self.lists);
         match &self.saved {
             Some(saved) if saved.has_set(s) => &all[..saved.sets[&s].uses],
             _ => all,
@@ -993,7 +1244,7 @@ impl Graph {
 
     #[inline(always)]
     pub(crate) fn then_bases(&self, x: u32) -> &[u32] {
-        let all = self.lists.get(&self.links[x as usize].bases);
+        let all = self.rest.get(&self.bases_of[x as usize]);
         match &self.saved {
             Some(saved) if saved.has_item(x) => &all[..saved.items[&x].bases],
             _ => all,
@@ -1001,7 +1252,7 @@ impl Graph {
     }
 
     pub(crate) fn members(&self, s: u32) -> &[u32] {
-        self.lists.get(&self.members[s as usize])
+        self.rest.get(&self.members[s as usize])
     }
 
     // How a plan takes effect. Lean: `copying_is_invisible`.
@@ -1021,13 +1272,13 @@ impl Graph {
             self.link(x, basis);
             self.note_new(x, &old, basis, valid);
         }
-        for &x in &request.take {
+        for &x in request.take.iter() {
             if !self.items[x as usize].removed {
                 note(self, x, if request.replaced { Kind::Replaced } else { Kind::Removed });
                 self.items[x as usize].removed = true;
             }
         }
-        for &x in &request.back {
+        for &x in request.back.iter() {
             if self.items[x as usize].removed {
                 note(self, x, Kind::Restored);
                 self.items[x as usize].removed = false;
@@ -1066,6 +1317,7 @@ impl Graph {
         plan.copied(x);
         self.save_item(x);
         self.items[x as usize] = item;
+        set_bit(&mut self.bits, x, item.valid);
         if old.valid && !item.valid {
             self.note(x, &old, Event::new(time, Kind::Fell));
         } else if rise {
@@ -1095,8 +1347,8 @@ impl Graph {
 
     fn settle_bases(&mut self, x: u32) {
         self.settle(x);
-        for i in 0..self.links[x as usize].bases.len() {
-            self.settle_basis(self.lists.at(self.links[x as usize].bases, i));
+        for i in 0..self.bases_of[x as usize].len() {
+            self.settle_basis(self.rest.at(self.bases_of[x as usize], i));
         }
     }
 
@@ -1107,7 +1359,9 @@ impl Graph {
             self.settle_basis(u);
             if u & SET != 0 {
                 let uses = self.sets[(u ^ SET) as usize].uses;
-                (0..uses.len()).for_each(|i| self.settle(self.lists.at(uses, i)));
+                for i in 0..uses.len(&self.many) {
+                    self.settle(uses.get(&self.many, &self.lists)[i]);
+                }
             }
         }
     }
@@ -1141,9 +1395,9 @@ impl Graph {
 
     /// The bases of an item, each as its inputs.
     pub fn bases(&self, x: u32) -> impl Iterator<Item = &[u32]> + '_ {
-        self.lists.get(&self.links[x as usize].bases).iter().map(|b| {
+        self.rest.get(&self.bases_of[x as usize]).iter().map(|b| {
             if b & SET != 0 {
-                self.lists.get(&self.members[(b ^ SET) as usize])
+                self.rest.get(&self.members[(b ^ SET) as usize])
             } else {
                 std::slice::from_ref(b)
             }
@@ -1157,7 +1411,7 @@ impl Graph {
             .iter()
             .flat_map(|u| {
                 if u & SET != 0 {
-                    self.lists.get(&self.sets[(u ^ SET) as usize].uses)
+                    self.sets[(u ^ SET) as usize].uses.get(&self.many, &self.lists)
                 } else {
                     std::slice::from_ref(u)
                 }
@@ -1178,8 +1432,9 @@ impl Graph {
         if item.place == 0 {
             item = self.item(x);
         }
-        let none = events.is_empty() && item.place != 0 && item.place <= t;
-        let bases = self.links[x as usize].bases.len();
+        let lacks_first = events.is_empty() || events.is_open();
+        let none = lacks_first && item.place != 0 && item.place <= t;
+        let bases = self.bases_of[x as usize].len();
         let none = none.then(|| born(&item, bases).rev()).into_iter().flatten();
         let last = self.unrecorded(x).filter(|e| e.time() <= t);
         last.into_iter().chain(self.events.until(events, t)).chain(none)
@@ -1213,7 +1468,8 @@ impl Graph {
     /// When the item was first more than expected.
     pub(crate) fn created(&self, x: u32) -> Option<u64> {
         let item = self.item(x);
-        match self.events.first(self.links[x as usize].events) {
+        let events = self.links[x as usize].events;
+        match self.events.first(events).filter(|_| !events.is_open()) {
             Some(e) => Some(e.time()),
             None => (item.place != 0).then_some(item.place),
         }
@@ -1235,7 +1491,7 @@ impl Graph {
     /// Whether the item was a source at a time, and how many bases it had.
     fn support(&self, x: u32, t: u64) -> (bool, usize) {
         let item = &self.items[x as usize];
-        let bases = self.links[x as usize].bases.len();
+        let bases = self.bases_of[x as usize].len();
         if t == u64::MAX {
             return (item.source, bases);
         }
@@ -1287,12 +1543,12 @@ impl Graph {
 
     /// The bases of an item as they are stored: items, and sets marked with [`SET`].
     pub(crate) fn stored_bases(&self, x: u32) -> &[u32] {
-        self.lists.get(&self.links[x as usize].bases)
+        self.rest.get(&self.bases_of[x as usize])
     }
 
     /// Place and members of a set.
     pub(crate) fn set(&self, s: u32) -> (u64, &[u32]) {
-        (self.sets[s as usize].place, self.lists.get(&self.members[s as usize]))
+        (self.sets[s as usize].place, self.rest.get(&self.members[s as usize]))
     }
 
     /// What a snapshot has to hold of an item, apart from its bases: flags, place and events.
@@ -1350,15 +1606,31 @@ impl Graph {
             ..Item::default()
         };
         let mut link = Links::default();
+        // The first events are not stored if they can be told from the item.
+        let at_first = |e: &&Event| {
+            matches!(e.kind(), Kind::BornBasis | Kind::BornSource | Kind::Basis)
+                && e.time() == place
+        };
+        let mut events = events;
+        if events.first().is_some_and(|e| at_first(&e) && e.kind() != Kind::Basis) {
+            let later = &events[events.iter().take_while(at_first).count()..];
+            let changes = |e: &Event| e.is_place() || e.is_basis() || e.kind() == Kind::Source;
+            if !later.iter().any(changes) {
+                events = later;
+                link.events = if later.is_empty() { Chain::default() } else { Chain::open() };
+            }
+        }
         events.iter().for_each(|&e| self.events.push(&mut link.events, e));
         self.links.push(link);
+        self.bases_of.push(List::default());
+        self.new_bit(item.valid);
         self.valid += item.valid as usize;
         self.items.push(item);
     }
 
     pub(crate) fn load_set(&mut self, place: u64, members: &[u32]) {
         let s = self.sets.len() as u32;
-        let list = self.lists.exact(members);
+        let list = self.rest.exact(members);
         for &m in members {
             self.lists.push(&mut self.links[m as usize].uses, SET | s);
         }
@@ -1369,13 +1641,13 @@ impl Graph {
 
     pub(crate) fn load_bases(&mut self, x: u32, bases: &[u32]) {
         for &b in bases {
-            self.lists.push(&mut self.links[x as usize].bases, b);
-            let uses = if b & SET != 0 {
-                &mut self.sets[(b ^ SET) as usize].uses
+            self.rest.push(&mut self.bases_of[x as usize], b);
+            if b & SET != 0 {
+                let uses = &mut self.sets[(b ^ SET) as usize].uses;
+                uses.push(&mut self.many, &mut self.lists, x);
             } else {
-                &mut self.links[b as usize].uses
-            };
-            self.lists.push(uses, x);
+                self.lists.push(&mut self.links[b as usize].uses, x);
+            }
         }
     }
 
@@ -1391,13 +1663,13 @@ impl Graph {
     /// Counts what a snapshot leaves out.
     pub(crate) fn finish(&mut self) {
         for s in 0..self.sets.len() {
-            let members = self.lists.get(&self.members[s]);
+            let members = self.rest.get(&self.members[s]);
             self.sets[s].missing =
                 members.iter().filter(|&&m| !self.items[m as usize].valid).count() as u32;
         }
         for x in 0..self.items.len() {
             let item = self.items[x];
-            let bases = self.lists.get(&self.links[x].bases).iter();
+            let bases = self.rest.get(&self.bases_of[x]).iter();
             let holding: Vec<u64> = bases.filter_map(|&b| self.holds(b)).collect();
             let early = holding.iter().filter(|&&p| p < item.place).count();
             if item.valid {
@@ -1425,19 +1697,18 @@ impl Graph {
     pub fn check(&self) {
         assert!(self.pending.is_none() && self.saved.is_none());
         for (s, set) in self.sets.iter().enumerate() {
-            let members = self.lists.get(&self.members[s]);
+            let members = self.rest.get(&self.members[s]);
             let missing = members.iter().filter(|&&m| !self.is_valid(m)).count();
             assert_eq!(set.missing as usize, missing, "missing members of set {s}");
             assert_eq!(set.place, self.latest(members), "place of set {s}");
         }
         assert_eq!(self.valid, self.items.iter().filter(|i| i.valid).count());
         for (x, item) in self.items.iter().enumerate() {
-            let holding: Vec<u64> = self
-                .lists
-                .get(&self.links[x].bases)
-                .iter()
-                .filter_map(|&b| self.holds(b))
-                .collect();
+            assert_eq!(self.bits[x / 64] >> (x % 64) & 1 != 0, item.valid, "bit of item {x}");
+        }
+        for (x, item) in self.items.iter().enumerate() {
+            let holding: Vec<u64> =
+                self.rest.get(&self.bases_of[x]).iter().filter_map(|&b| self.holds(b)).collect();
             assert_eq!(
                 item.valid,
                 !item.removed && (item.source || !holding.is_empty()),

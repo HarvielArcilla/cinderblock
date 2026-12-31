@@ -26,6 +26,22 @@ struct Result {
     times: [Vec<Duration>; 6],
     answers: Vec<u64>,
     finished: bool,
+    spent: Duration,
+}
+
+/// How often the published algorithms are measured.
+const TURNS: usize = 15;
+
+impl Result {
+    /// Takes the shorter time of each operation.
+    fn shorten(&mut self, other: Result) {
+        assert_eq!(self.answers, other.answers);
+        self.spent += other.spent;
+        self.load = self.load.min(other.load);
+        for (a, b) in self.times.iter_mut().flatten().zip(other.times.into_iter().flatten()) {
+            *a = b.min(*a);
+        }
+    }
 }
 
 fn digest(mut xs: Vec<u32>) -> (usize, u64) {
@@ -39,8 +55,14 @@ fn run(s: &mut dyn Store, w: &World, limit: Duration) -> Result {
     let start = Instant::now();
     s.load(w);
     let load = start.elapsed();
-    let mut r =
-        Result { name: s.name(), load, times: Default::default(), answers: vec![], finished: true };
+    let mut r = Result {
+        name: s.name(),
+        load,
+        times: Default::default(),
+        answers: vec![],
+        finished: true,
+        spent: load,
+    };
     let begin = Instant::now();
     for op in &w.ops {
         if begin.elapsed() > limit {
@@ -60,6 +82,7 @@ fn run(s: &mut dyn Store, w: &World, limit: Duration) -> Result {
         r.times[kind].push(time);
         r.answers.push(h);
     }
+    r.spent += begin.elapsed();
     eprintln!(
         "{} loaded in {:.1} s, {} operations in {:.1} s",
         r.name,
@@ -120,7 +143,8 @@ fn algorithms(dir: &str) {
         world::references(),
         world::confirmations(),
     ];
-    for w in worlds {
+    let only = std::env::var("ONLY").unwrap_or_default();
+    for w in worlds.into_iter().filter(|w| w.name.contains(&only)) {
         println!("## {}\n", w.name);
         let inputs: usize = w.bases.iter().map(|b| b.1.len()).sum();
         println!(
@@ -131,11 +155,26 @@ fn algorithms(dir: &str) {
         );
         let limit = Duration::from_secs(30);
         waste(&w);
-        let mut all = vec![run(&mut Embedded::default(), &w, limit)];
         // Anything after the directory leaves out the others.
+        let ours = std::env::args().count() > 3;
         let ways = [Way::DeleteRederive, Way::BackwardForward, Way::Rounds];
-        for way in ways.into_iter().filter(|_| std::env::args().count() < 4) {
-            all.push(run(&mut Published::new(way), &w, limit));
+        let mut all: Vec<Result> = Vec::new();
+        // The systems take turns, and the shortest time of each operation counts, as other work of
+        // the machine only makes times longer. A system that takes long has fewer turns.
+        for turn in 0..TURNS {
+            for i in 0..=if ours { 0 } else { ways.len() } {
+                if all.get(i).is_some_and(|r| r.spent.as_secs() >= 10) {
+                    continue;
+                }
+                let r = match i {
+                    0 => run(&mut Embedded::default(), &w, limit),
+                    _ => run(&mut Published::new(ways[i - 1]), &w, limit),
+                };
+                match turn {
+                    0 => all.push(r),
+                    _ => all[i].shorten(r),
+                }
+            }
         }
         table(&mut all, &[]);
     }

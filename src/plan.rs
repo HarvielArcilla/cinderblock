@@ -540,11 +540,11 @@ impl Team {
 
 /// A large update. First it is made, then [attached](Graph::attach) to the graph, and then copied.
 pub(crate) struct Plan {
-    pub request: Request,
+    pub request: Request<'static>,
     /// When the plan began, once it has taken effect.
     pub start: u64,
     /// The time from there on. Items that become void in the same round do so at the same time.
-    /// Those that become valid get a time each.
+    /// Those that get a new place get a time each.
     pub now: u32,
     looks: u32,
     repaired: bool,
@@ -582,7 +582,11 @@ impl Plan {
         let mut arrays = Arrays::default();
         arrays.items.grow(items);
         arrays.sets.grow(sets);
-        let mut request = request.clone();
+        let mut request = Request {
+            take: request.take.to_vec().into(),
+            back: request.back.to_vec().into(),
+            ..*request
+        };
         request.new = request.new.filter(|&(x, b)| !host.read(|g| known(g, x, b)));
         Plan {
             removed: Arc::new(request.take.iter().copied().collect()),
@@ -612,7 +616,7 @@ impl Plan {
             }
             let site = Site { host, team: (threads > 1).then_some((&team, threads - 1)) };
             let look = self.request.back.iter().copied().chain(self.request.new.map(|n| n.0));
-            self.settle(&site, self.request.take.clone(), look.collect());
+            self.settle(&site, self.request.take.to_vec(), look.collect());
         });
     }
 
@@ -668,13 +672,17 @@ impl Plan {
             self.looks += 1;
             let found = self.job(site, Kind::Look, look);
             let mut items = Vec::new();
+            let back = self.now;
             for f in &found {
                 for &(x, word, lost) in &f.round {
                     let cell = self.arrays.items.at(x);
-                    cell.when.store(self.now, Release);
                     cell.word.store(word, Release);
                     cell.lost.store(lost, Release);
-                    self.now += 1;
+                    // Each new place is another one. All that return to their places do so at once.
+                    if word & KIND == NEW {
+                        self.now += 1;
+                    }
+                    cell.when.store(if word & KIND == NEW { self.now } else { back }, Release);
                     items.push(x);
                 }
             }
@@ -682,6 +690,7 @@ impl Plan {
             if items.is_empty() {
                 return;
             }
+            self.now += 1;
             self.more += items.len() as i64;
             self.up.extend(&items);
             let found = self.job(site, Kind::Gain, items);
@@ -898,7 +907,7 @@ impl Plan {
 
     /// All items and sets that may differ from the graph, in parts to copy at a time.
     pub fn parts(&self) -> impl Iterator<Item = &[u32]> {
-        [&self.touched, &self.down, &self.up].into_iter().flat_map(|l| l.chunks(1024))
+        [&self.down, &self.up, &self.touched].into_iter().flat_map(|l| l.chunks(1024))
     }
 
     /// An item that is `item` in the graph, whether the plan made it valid at some point, and the
@@ -958,7 +967,7 @@ mod tests {
     }
 
     /// Some change. Bases can be on anything if `loops`, otherwise only on earlier items.
-    fn change(r: &mut Random, g: &mut Graph, loops: bool) -> Request {
+    fn change(r: &mut Random, g: &mut Graph, loops: bool) -> Request<'static> {
         let n = g.len();
         let some = |r: &mut Random, k: usize| -> Vec<u32> {
             (0..1 + r.below(k)).map(|_| r.below(n) as u32).collect()
@@ -973,10 +982,10 @@ mod tests {
                     true => SOURCE,
                     false => g.basis(x, &mut inputs).unwrap(),
                 };
-                Request { new: Some((x, new)), back: vec![x], ..Request::default() }
+                Request { new: Some((x, new)), back: vec![x].into(), ..Request::default() }
             }
-            5..9 => Request { take: some(r, 3), ..Request::default() },
-            _ => Request { back: some(r, 6), ..Request::default() },
+            5..9 => Request { take: some(r, 3).into(), ..Request::default() },
+            _ => Request { back: some(r, 6).into(), ..Request::default() },
         }
     }
 

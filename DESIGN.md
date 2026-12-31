@@ -36,7 +36,7 @@ support. Loops need no separate algorithm.
 
 ### What is proved
 
-89 theorems in total, without `sorry` or additional axioms. The most important ones:
+94 theorems in total, without `sorry` or additional axioms. The most important ones:
 
 | Property | Theorem |
 |---|---|
@@ -54,6 +54,8 @@ support. Loops need no separate algorithm.
 | A plan takes effect at once, although it is copied to the graph later, in any order | `copying_is_invisible` |
 | Of what became void, only items with a late basis can have another one | `only_late_bases_return` |
 | Counts stay right on the way back as well, so returning items do not have to look at their bases | `count_is_kept_on_return` |
+| Items can return one after another in any order. One that gets back an early basis keeps its place | `any_order_returns`, `returns_to_its_place` |
+| No basis of a void item holds. So the bases that it gains during an update are all it has, and at a new place all of them are early | `gained_is_all`, `holding_goes_up`, `new_place_counts_all` |
 | `WHY` ends at sources and never goes in circles | `why_ends` |
 | The stored count stays right with one subtraction per use | `count_is_kept` |
 | Forgetting replaced versions and all bases that use them changes no other item, now or later | `forgetting_is_safe` |
@@ -87,7 +89,7 @@ and made as a plan. ([`Rounds.lean`](proofs/Cinderblock/Rounds.lean), [`plan.rs`
 
 Only one plan exists at a time. Compaction waits for it.
 
-Items that become void in the same round have the same time in the history. Items that return get a place each: with one place for a whole
+Items that become void in the same round have the same time in the history. Items that return to their places share a time as well. Items that need new places get one each: with one place for a whole
 round, more bases were late, and 1.7 times as many items were voided in vain on a workload full of loops.
 
 ## Optimizations
@@ -102,12 +104,18 @@ round, more bases were late, and 1.7 times as many items were voided in vain on 
 | Keep what an update reads of each item in 16 bytes, apart from the rest | Fewer waits for memory | Measured |
 | Do not look for another basis if none was late | Most items that become void are done with one visit | Proved and measured |
 | Keep counting early bases of void items during an update | Restoring 4 million items took 0.8 s instead of 3.0 s in process | Proved and measured |
+| Return an item as soon as it gets back an early basis. Only others wait for a new place | One visit per returning item, and the last one found goes first, so its data is still in the cache | Proved and measured |
+| Count what a waiting item gains | Its bases are not looked at again. Restores of packages took about 5% less time | Proved and measured |
+| One record of a time for all items that change in the same round | 8 bytes of history per change, not 12. Restores took about 10% less time | Tested and measured |
+| A set that is a basis of one item stores that item itself | 16 bytes per set, not 24 | Measured |
 | No records for bases that an item gets in the millisecond in which it becomes valid | Less history. How much depends on the data | Tested |
 | Lists grow by a third or a half, not by a factor of two | Less spare room | Measured |
 | Graph in memory, content on disk | No disk reads to find out what becomes void | See below |
 
 Rejected:
 
+- **Reading ahead what will be needed soon**, and **an array of its own for the numbers of void inputs.** Neither was faster than the noise of the
+  measurement.
 - **Moving items to a new place when they get a late basis.** With 5% late bases, this saved at most 14% of the steps, not
   including the cost of moving. Not worth the complexity.
 - **Storing the sources of each item.** This can take 2ⁿ sets where 4n + 1 bases suffice (`sets_of_sources_explode`).
@@ -142,7 +150,7 @@ Questions about the past are answered from recorded changes ([`History.lean`](pr
 - **Causes are not recorded.** They follow from the order in which items became void (`cause_is_earlier`), and always lead to something that was
   taken away in the same update (`every_loss_has_a_cause`).
 - **Items to which only one thing happened need no record.** Their place says when.
-- **Structure.** All records are in one array that only grows, 12 bytes each, and point to the one before of the same item. Every 16th has a link
+- **Structure.** All records are in one array that only grows, 8 bytes each, and point to the one before of the same item. Every 16th has a link
   further back, which makes any time reachable in O(log n) jumps (Myers 1983). An array per item was tried first. Removing many items took about 35% longer with it,
   as each record went to another place in memory.
 - **Cost.** In version 0.2, removals took 0 to 15% longer over the network than without history. Without the network, it was 16 to 97%, and mostly less than 65%. Reads took the same time.
@@ -155,7 +163,7 @@ Questions about the past are answered from recorded changes ([`History.lean`](pr
 | Every change of the graph | Log on disk, written before the reply. Compaction replaces it with a snapshot |
 | Content of each version | Files on disk that are only appended to, found by position |
 
-Measured: 48 to 158 bytes per item for the graph, or 22 to 37 for each item or basis, and 60 to 75 bytes more for the key and version. With 32-bit numbers, one graph is
+Measured: 48 to 149 bytes per item for the graph, or 22 to 32 for each item or basis, and 60 to 75 bytes more for the key and version. With 32-bit numbers, one graph is
 limited to about 700 million versions, 4 billion entries and 4 billion records of history. History comes on top.
 
 Small changes run one after another, and reads between them. A small dry run is an update that is undone from a list of changes. A large
@@ -209,6 +217,8 @@ made to be bad for Cinderblock. Times are in the [README](README.md#performance)
 
 - **Delete/Rederive** voids everything that loses any basis. It is good if most of that stays void, as in lineage, and bad if items have several bases.
 - **Backward/Forward** searches for another proof before it voids an item. The search gets long where many items confirm each other.
+- **In version 0.5**, Cinderblock is faster than all three in 17 or 18 of 20 comparisons. Delete/Rederive restores items 1.1 to 1.2 times faster on some
+  workloads. What is left of this difference is the cost of the history.
 - **Rounds** counts, as Cinderblock does, but by the round of a computation from scratch in which an item appears. These rounds have to be kept exact, so
   removals also change items that stay valid. A place only has to be earlier than the places that depend on it, so it can stay as it is. That is the
   main difference, and its price is late bases.
@@ -223,7 +233,7 @@ explanations, and machine-checked proofs of the algorithm.
 
 ## Open questions
 
-- **Many cores.** Plans were 1.6 to 1.9 times faster on 2 cores than on 1. Nothing is known about more. Taking a plan over into the graph uses one core.
+- **Many cores.** Plans were 1.6 to 2.4 times faster on 2 cores than on 1. Nothing is known about more. Taking a plan over into the graph uses one core.
 - **Medium-sized changes** of just more than 100,000 steps are begun twice, once directly and once as a plan.
 - **Changes wait for a compaction.** The same method as for plans could avoid this.
 - **More than one server.** Uses that cross servers are not designed yet.

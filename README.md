@@ -1,7 +1,7 @@
 # Cinderblock
 
 > [!WARNING]
-> **This is work in progress.** Version 0.4.0 has no authentication, no encryption and no replication. We know of no
+> **This is work in progress.** Version 0.5.0 has no authentication, no encryption and no replication. We know of no
 > production use. File formats and commands will change.
 
 Cinderblock is a database that records what each item is based on. When you remove or replace an item, each item that has
@@ -121,14 +121,14 @@ To set the number of cores, use `--threads`.
 
 ## Correctness
 
-- We proved the algorithm in Lean ([`proofs/`](proofs/Cinderblock/Engine.lean), 89 theorems). After each update, exactly the
+- We proved the algorithm in Lean ([`proofs/`](proofs/Cinderblock/Engine.lean), 94 theorems). After each update, exactly the
   correct items are valid. This is also true if items are based on each other in loops.
 - We also proved that the number of cores and the sequence of steps do not change the result. The correction of a plan is exact
   ([`Rounds.lean`](proofs/Cinderblock/Rounds.lean)).
 - The proofs are about the algorithm. The Rust code is tested, but it is not proved.
 - The Rust engine agrees with the proved program on 12,000 states ([`tests/lean.trace`](tests/lean.trace)). It also agrees with the
   definition on random graphs. After each update, the tests check all stored counts.
-- For large changes, we made approximately 1 million plans on small random graphs. Other changes occurred while each plan was made,
+- For large changes, we made plans on approximately 60,000 small random graphs. Other changes occurred while each plan was made,
   corrected and copied. Each result was correct.
 - In another test, five clients used one server at the same time, with large changes and compactions. After that, a second database
   that read the log had the same state.
@@ -140,7 +140,7 @@ To set the number of cores, use `--threads`.
 ## Performance
 
 We measured on one machine with 2 cores and 8 GB of memory. All tables show the first of two runs. In the second run, no mean time of
-Cinderblock over the network was more than 21% longer. All results are in [`bench/RESULTS.md`](bench/RESULTS.md).
+Cinderblock over the network was longer. All results are in [`bench/RESULTS.md`](bench/RESULTS.md).
 
 ### Comparison with other databases
 
@@ -148,54 +148,69 @@ The table shows the mean time to remove something and to receive the list of all
 
 | Workload | Items that become void | Cinderblock | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|---|
-| AI agent memory (simulated) | fewer than 10 | **0.04 ms** | 0.29 ms | 15 ms | 1.8 ms |
-|  | 10 to 999 | **0.07 ms** | 3.4 ms | 51 ms | 10 ms |
-| Data and ML lineage (simulated) | fewer than 10 | **0.05 ms** | 0.19 ms | 4.7 ms | 0.52 ms |
-|  | 10 to 999 | **0.15 ms** | 3.3 ms | 12 ms | 6.4 ms |
-|  | 1,000 or more | **1.6 ms** | 57 ms | 94 ms | 89 ms |
-| Rust packages (real data) | fewer than 10 | **0.03 ms** | 0.09 ms | 1.9 ms | 0.45 ms |
-|  | 10 to 999 | **0.07 ms** | 3.4 ms | 9.5 ms | 4.8 ms |
-|  | 1,000 or more | **3.5 ms** | 218 ms | 230 ms | 236 ms |
+| AI agent memory (simulated) | fewer than 10 | **0.04 ms** | 0.28 ms | 14 ms | 1.8 ms |
+|  | 10 to 999 | **0.07 ms** | 3.3 ms | 48 ms | 10 ms |
+| Data and ML lineage (simulated) | fewer than 10 | **0.05 ms** | 0.14 ms | 4.4 ms | 0.43 ms |
+|  | 10 to 999 | **0.13 ms** | 3.0 ms | 11 ms | 5.6 ms |
+|  | 1,000 or more | **1.2 ms** | 55 ms | 87 ms | 78 ms |
+| Rust packages (real data) | fewer than 10 | **0.04 ms** | 0.09 ms | 1.8 ms | 0.39 ms |
+|  | 10 to 999 | **0.07 ms** | 3.1 ms | 8.7 ms | 4.5 ms |
+|  | 1,000 or more | **3.4 ms** | 200 ms | 207 ms | 211 ms |
 
 | Agent memory, one client | Cinderblock | Redis | FalkorDB | PostgreSQL |
 |---|---|---|---|---|
-| Is the item valid? | 0.031 ms | **0.028 ms** | 0.099 ms | 0.055 ms |
-| Add an item | **0.036 ms** | 0.069 ms | 4.3 ms | 0.30 ms |
-| Memory | **74 MB** | 226 MB | 208 MB | not measured |
+| Is the item valid? | 0.032 ms | **0.029 ms** | 0.096 ms | 0.055 ms |
+| Add an item | **0.037 ms** | 0.068 ms | 4.1 ms | 0.35 ms |
+| Memory | **68 MB** | 227 MB | 201 MB | not measured |
 
 Cinderblock records history in these measurements. The other databases do not.
 
 ### Comparison with published algorithms
 
 The other databases have no function for this problem. Thus we also compared Cinderblock with three algorithms that were made for it. We
-wrote them in Rust, on plain arrays. The table shows the mean time for each removal, in process, on one core.
+wrote them in Rust, on plain arrays. The table shows mean times, in process, on one core.
 
-| Workload | Items that become void | Cinderblock | Delete/Rederive (1993) | Backward/Forward (2015) | Rounds (after 1996, 2019) |
+| Workload | Operation | Cinderblock | Delete/Rederive (1993) | Backward/Forward (2015) | Rounds (after 1996, 2019) |
 |---|---|---|---|---|---|
-| AI agent memory | fewer than 10 | **1.2 us** | 5.6 ms | 378 us | 6.4 us |
-|  | 10 to 999 | **10 us** | 15 ms | 2.7 ms | 87 us |
-| Data and ML lineage | fewer than 10 | 1.2 us | **0.7 us** | 5.2 us | 2.0 us |
-|  | 10 to 999 | 26 us | **20 us** | 638 us | 91 us |
-|  | 1,000 or more | 423 us | **407 us** | 8.8 ms | 1.6 ms |
-| Rust packages | fewer than 10 | **0.7 us** | 32 us | 21 us | 1.5 us |
-|  | 10 to 999 | **11 us** | 21 us | 110 us | 37 us |
-|  | 1,000 or more | 1.0 ms | **0.8 ms** | 3.3 ms | 4.8 ms |
-| References, full of loops | fewer than 10 | **1.6 us** | 35 ms | 2.0 ms | 2.4 us |
-|  | 1,000 or more | **0.9 ms** | 39 ms | 13 ms | 2.4 ms |
-| Confirmations, in no order | fewer than 10 | **4.1 us** | 32 ms | 33 ms | 7.9 us |
-|  | 10 to 999 | **14 us** | 36 ms | 44 ms | 23 us |
-|  | 1,000 or more | **1.8 ms** | 35 ms | 47 ms | 4.3 ms |
+| AI agent memory | Is the item valid? | **0.03 us** | 0.07 us | 0.09 us | 0.04 us |
+|  | Add | **0.28 us** | 0.74 us | 0.54 us | 0.50 us |
+|  | Restore | **0.70 us** | 1.4 us | 1.5 us | 2.5 us |
+|  | Remove, fewer than 10 | **0.54 us** | 5.0 ms | 316 us | 3.9 us |
+|  | Remove, 10 to 999 | **5.6 us** | 13 ms | 2.1 ms | 55 us |
+| Data and ML lineage | Restore | **31 us** | 32 us | 44 us | 65 us |
+|  | Remove, fewer than 10 | **0.55 us** | 0.56 us | 3.5 us | 1.1 us |
+|  | Remove, 10 to 999 | **11 us** | 18 us | 439 us | 53 us |
+|  | Remove, 1,000 or more | **0.20 ms** | 0.35 ms | 5.6 ms | 1.1 ms |
+| Rust packages | Restore | 22 us | **20 us** | 21 us | 82 us |
+|  | Remove, fewer than 10 | **0.25 us** | 28 us | 18 us | 0.95 us |
+|  | Remove, 10 to 999 | **5.0 us** | 19 us | 93 us | 27 us |
+|  | Remove, 1,000 or more | **0.39 ms** | 0.70 ms | 2.8 ms | 2.8 ms |
+| References, full of loops | Restore | 13 us | **11 us** | 13 us | 60 us |
+|  | Remove, fewer than 10 | **0.56 us** | 33 ms | 1.7 ms | 1.9 us |
+|  | Remove, 1,000 or more | **0.39 ms** | 36 ms | 9.0 ms | 2.1 ms |
+| Confirmations, in no order | Restore | **30 us** | 31 us | 33 us | 126 us |
+|  | Remove, fewer than 10 | **2.5 us** | 49 ms | 42 ms | 8.2 us |
+|  | Remove, 10 to 999 | **9.3 us** | 55 ms | 56 ms | 24 us |
+|  | Remove, 1,000 or more | **1.3 ms** | 54 ms | 60 ms | 5.1 ms |
 
-- Delete/Rederive is approximately as fast as Cinderblock on lineage and on large removals of packages. Each of them was faster
-  in some of the measurements. Delete/Rederive restores items up to 1.8 times faster.
-- On the other workloads, Delete/Rederive needs up to 22,000 times more time. Cinderblock is the only one of the four that is fast on all
-  five workloads.
-- Cinderblock records history in these measurements. The other algorithms do not.
+"Fewer than 10" and the other limits are the number of items that become void.
+
+- Cinderblock was the fastest in 18 of the 20 rows. In the second run, it was the fastest in 17 rows.
+- Cinderblock was the fastest for all removals in both runs. Two rows for lineage are almost equal: the restore, and the removal of
+  fewer than 10 items.
+- Delete/Rederive restores packages, references and confirmations up to 1.2 times faster. The confirmations were
+  different in the two runs.
+- Delete/Rederive and Backward/Forward also load the data faster. They store less for each item.
+- Cinderblock records history in these measurements. The other algorithms do not. Without history, Cinderblock restored packages faster
+  than Delete/Rederive.
+- The systems took up to 15 turns. The table uses the shortest time of each operation, because other work on the machine only makes times
+  longer. Thus you cannot compare this table with the table of version 0.4.0, which had one turn.
 - We made the last two workloads to be difficult for Cinderblock. Many items get another basis on something newer. For each item that stays void,
-  Cinderblock then makes 1.4 to 2.1 more items void for a moment.
+  Cinderblock then makes 1.4 to 2.0 more items void for a moment.
 - The authors of these algorithms could possibly write faster versions. We gave the algorithms complete bases. The systems that they
   come from calculate the bases from rules.
-- We stopped a measurement after 30 seconds. This occurred for Delete/Rederive and Backward/Forward on the last two workloads.
+- We stopped a measurement after 30 seconds. This occurred for Delete/Rederive on the last two workloads, and for Backward/Forward on the last one.
+  Their means are for the operations before that time.
 
 ### Large changes and other clients
 
@@ -204,38 +219,39 @@ became void. At the same time, a second client read items, and a third client ad
 
 | Change | Time | Longest read of others | Longest addition of others | Longest wait in version 0.3.0 |
 |---|---|---|---|---|
-| No change | - | 1.3 ms | 1.4 ms | 1.3 ms |
-| Dry run | 0.7 s | 12 ms | 13 ms | 1,087 ms |
-| Removal | 1.0 s | 9 ms | 9 ms | 670 ms |
-| Restore, with a list of all names | 1.7 s | 15 ms | 18 ms | 1,112 ms |
-| Removal, with a list of all names | 1.5 s | 20 ms | 20 ms | 1,066 ms |
+| No change | - | 1.0 ms | 1.2 ms | 1.3 ms |
+| Dry run | 0.6 s | 8 ms | 8 ms | 1,087 ms |
+| Removal | 0.7 s | 6 ms | 6 ms | 670 ms |
+| Restore, with a list of all names | 1.4 s | 18 ms | 18 ms | 1,112 ms |
+| Removal, with a list of all names | 1.4 s | 11 ms | 11 ms | 1,066 ms |
 
-- The column "Time" is for a change without other clients. With two other clients on the 2 cores, the changes needed 1.1 to 6.8 seconds.
+- The column "Time" is for a change without other clients. With two other clients on the 2 cores, the changes needed 1.0 to 3.8 seconds.
 - The other columns show the longest wait of both runs. For version 0.3.0, there was one run.
 - If a client is alone, some large changes need more time than in version 0.3.0. For Rust packages, removals of 1,000 or more
-  items needed 1.3 to 1.5 times more time. This is the cost of the plan, which lets other clients continue.
+  items needed 1.2 to 1.4 times more time. This is the cost of the plan, which lets other clients continue.
 
 ### Size
 
 | Graph | Memory | For each item or basis | Time to build | Removal of 1 million items, on 1 core |
 |---|---|---|---|---|
-| 1 million items, 1.2 million bases | 0.08 GB | 37 bytes | 0.1 s | 0.11 s |
-| 10 million items, 12 million bases | 0.57 GB | 26 bytes | 2 s | 0.14 s |
-| 100 million items, 120 million bases | 4.81 GB | 22 bytes | 22 s | 0.13 s |
-| All of crates.io, with history | 0.95 GB | 34 bytes | 8 s | not measured |
+| 1 million items, 1.2 million bases | 0.07 GB | 30 bytes | 0.1 s | 0.04 s |
+| 10 million items, 12 million bases | 0.60 GB | 27 bytes | 2 s | 0.05 s |
+| 100 million items, 120 million bases | 4.79 GB | 22 bytes | 18 s | 0.05 s |
+| All of crates.io, with history | 0.85 GB | 32 bytes | 6 s | not measured |
 
 - The time for a removal depends on what becomes void. It does not depend on the size of the graph.
 - These graphs are in process and have no names. In the server, the names and versions of crates.io needed 0.45 GB more.
 - The first three graphs are simulated.
-- A plan for a large change was 1.6 to 1.9 times faster on 2 cores than on 1 core.
-- For crates.io, a dry run of a security advisory needed 19 us (median). A dry run for a package needed 1.5 us (median).
+- The last column is for a change without a plan. A plan needed 1.8 to 2.7 times that time on 1 core, and 1.0 to 1.5 times on
+  2 cores.
+- For crates.io, a dry run of a security advisory needed 20 us (median). A dry run for a package needed 1.4 us (median).
 
 ### History, compaction and start
 
 - With 1 million items, `VALID` and `VALID ... AT` need the same time: 0.03 ms. This is also true for an item that changed 1 million times.
   `WHY ... AT` needs 0.05 ms for that item.
-- `COMPACT` needed 2 s for 1 million items with 200 bytes each. During this time, no read needed more than 7 ms.
-- A start with this data needed 0.7 s.
+- `COMPACT` needed 2 s for 1 million items with 200 bytes each. During this time, no read needed more than 5 ms.
+- A start with this data needed 0.6 s.
 
 ### Method
 

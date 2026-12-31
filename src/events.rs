@@ -4,6 +4,9 @@
 //! write at its end. Each points to the one before of the same item. Every 16th also has a
 //! link further back, with which any time is found in O(log n) steps (Myers, "An applicative
 //! random-access stack", 1983).
+//!
+//! What happens to many items at the same time is stored once, as a moment. So an event takes 8
+//! bytes, and 8 more if it is the only one of its moment.
 
 /// What can happen to an item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,32 +72,75 @@ impl Event {
 pub(crate) struct Chain {
     /// One more than the number of the last event, or zero.
     last: u32,
+    /// How many there are. The highest bit is [`OPEN`].
     len: u32,
 }
+/// The first events of the item are not stored, as the item tells what they were.
+const OPEN: u32 = 1 << 31;
 impl Chain {
     pub fn is_empty(self) -> bool {
-        self.len == 0
+        self.last == 0
+    }
+    pub fn is_open(self) -> bool {
+        self.len & OPEN != 0
+    }
+    /// A chain to which the first events of the item do not belong.
+    pub fn open() -> Chain {
+        Chain { last: 0, len: OPEN }
+    }
+    fn len(self) -> u32 {
+        self.len & !OPEN
     }
 }
 
 const BLOCK: u32 = 16;
 
-#[derive(Default)]
 pub(crate) struct Events {
-    events: Vec<Event>,
-    /// For each, one more than the number of the event before of the same item, or zero.
-    before: Vec<u32>,
+    /// For each event, one more than the number of the event before of the same item, or zero, and
+    /// its moment.
+    events: Vec<[u32; 2]>,
+    moments: Vec<Event>,
+    /// Some moments, to find them again.
+    known: Box<[u32; KNOWN]>,
     /// Events at the end of a block, and where they link to, counted in the same way.
     links: Vec<(u32, u32)>,
+}
+const KNOWN: usize = 4096;
+
+impl Default for Events {
+    fn default() -> Events {
+        let known = Box::new([0; KNOWN]);
+        Events { events: Vec::new(), moments: Vec::new(), known, links: Vec::new() }
+    }
 }
 
 impl Events {
     fn event(&self, at: u32) -> Event {
-        self.events[at as usize - 1]
+        self.moments[self.events[at as usize - 1][1] as usize]
     }
 
     fn before(&self, at: u32) -> u32 {
-        self.before[at as usize - 1]
+        self.events[at as usize - 1][0]
+    }
+
+    /// The number of a moment, which is new if need be.
+    #[inline(always)]
+    pub fn moment(&mut self, event: Event) -> u32 {
+        match self.moments.last() {
+            Some(&last) if last == event => self.moments.len() as u32 - 1,
+            _ => self.other_moment(event),
+        }
+    }
+
+    fn other_moment(&mut self, event: Event) -> u32 {
+        let slot = (event.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize % KNOWN;
+        let known = self.known[slot];
+        if self.moments.get(known as usize) == Some(&event) {
+            return known;
+        }
+        self.moments.push(event);
+        self.known[slot] = self.moments.len() as u32 - 1;
+        self.known[slot]
     }
 
     /// The link of an event at the end of a block.
@@ -111,21 +157,60 @@ impl Events {
     }
 
     pub fn push(&mut self, c: &mut Chain, event: Event) {
-        self.events.push(event);
-        self.before.push(c.last);
+        let moment = self.moment(event);
+        self.push_at(c, moment);
+    }
+
+    /// Adds an event of a [`moment`](Self::moment) that is known already.
+    #[inline(always)]
+    pub fn push_at(&mut self, c: &mut Chain, moment: u32) {
+        self.events.push([c.last, moment]);
         c.len += 1;
         // `Graph` makes sure that there is room.
         let at = self.events.len() as u32;
-        if c.len.is_multiple_of(BLOCK) {
-            self.links.push((at, self.new_link(*c)));
+        if c.len().is_multiple_of(BLOCK) {
+            self.end_block(*c, at);
         }
         c.last = at;
+    }
+
+    #[cold]
+    fn end_block(&mut self, c: Chain, at: u32) {
+        self.links.push((at, self.new_link(c)));
+    }
+
+    /// If the last event of an item is one of the current update, which are those from `first` on,
+    /// and tells that it became void, drops it from the chain.
+    pub fn takes_back(&self, c: &mut Chain, first: usize) -> bool {
+        let fell = c.last as usize > first && self.event(c.last).kind() == Kind::Fell;
+        if fell {
+            c.last = self.before(c.last);
+            c.len -= 1;
+            if c.last == 0 {
+                *c = Chain::default();
+            }
+        }
+        fell
+    }
+
+    /// How many events and moments there are.
+    pub fn mark(&self) -> (usize, usize) {
+        (self.events.len(), self.moments.len())
+    }
+
+    /// Goes back to a [`mark`](Self::mark). No item may refer to later events.
+    pub fn go_back(&mut self, (len, moments): (usize, usize)) {
+        self.events.truncate(len);
+        self.moments.truncate(moments);
+        while self.links.last().is_some_and(|l| l.0 as usize > len) {
+            self.links.pop();
+        }
     }
 
     /// Where the end of block number `n` links to: the end of another block, or nothing. In
     /// skew binary numbers, that is `n` without its last digit.
     fn new_link(&self, c: Chain) -> u32 {
-        let n = c.len / BLOCK;
+        let n = c.len() / BLOCK;
         if n == 1 {
             return 0;
         }
@@ -169,7 +254,7 @@ impl Events {
     /// The first event of which `is` holds, if it holds of all from there on. The last event if
     /// it holds of none.
     fn back(&self, c: Chain, is: impl Fn(Event) -> bool) -> u32 {
-        let (mut at, mut left) = (c.last, c.len);
+        let (mut at, mut left) = (c.last, c.len());
         if at == 0 || !is(self.event(at)) {
             return at;
         }
@@ -189,7 +274,7 @@ impl Events {
     }
 
     pub fn bytes(&self) -> usize {
-        8 * self.events.len() + 4 * self.before.len() + 8 * self.links.len()
+        8 * (self.events.len() + self.moments.len() + self.links.len())
     }
 }
 
