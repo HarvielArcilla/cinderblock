@@ -194,11 +194,55 @@ pub struct Db {
     /// The past is known after this time of the graph.
     cut: u64,
     fixed: Option<u64>,
+    /// The marks in the log, and where each begins. Whoever starts to write first puts a new one there,
+    /// so that logs can be compared. Lean: `one_mark_is_enough_in_bytes`.
+    marks: Marks,
+    /// Grows with each mark. Of two logs with the same leaders, the one with the higher rank, and then
+    /// the longer one, has all that the other one confirmed. Lean: `furthest_has_all`.
+    rank: u64,
+    /// The marks of the log that the last compaction replaced, and where that log ended.
+    before: (u64, Marks),
+    /// Whether the last mark is from this process, which has written all that follows.
+    own: bool,
     /// Changes when items get other numbers.
     pub(crate) generation: u64,
 }
 
 const NONE: u32 = u32::MAX;
+
+/// A number that nobody else has.
+pub(crate) type Mark = u128;
+type Marks = Vec<(Mark, u64)>;
+/// How many marks of a replaced log are kept.
+const MARKS: usize = 1000;
+
+/// A promotion counts more than any number of starts, so that an old leader that starts again does not
+/// get ahead of the new one.
+const PROMOTION: u64 = 1_000_000_000;
+
+/// A random number, from the keys that the standard library takes from the operating system.
+pub(crate) fn random() -> u128 {
+    use std::hash::{BuildHasher, RandomState};
+    let one = || RandomState::new().hash_one(std::process::id()) as u128;
+    one() << 64 | one()
+}
+
+/// How the log of a follower relates to the one here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Relation {
+    /// It is the beginning of this one.
+    Beginning,
+    /// This one has all that is in it, but was compacted since.
+    Older,
+    /// It can have changes that are not here.
+    Unknown,
+}
+
+/// The last mark that begins before `end`. Another log can end in the middle of a mark here, and then
+/// the two differ. Lean: `end_of_a_mark_is_not_enough`.
+fn last_mark(marks: &Marks, end: u64) -> Option<Mark> {
+    marks.iter().rev().find(|m| m.1 <= end).map(|m| m.0)
+}
 
 /// The first byte of each kind of entry in the log. The time of the change follows. Entries
 /// for snapshots come at the start of a compacted log.
@@ -210,6 +254,8 @@ mod entry {
     pub const ERASE: u8 = 5;
     /// Several of the first four in one.
     pub const GROUP: u8 = 6;
+    /// Comes before all that a process writes. Has no time.
+    pub const MARK: u8 = 7;
     pub const KEY: u8 = 16;
     pub const VERSION: u8 = 17;
     pub const SET: u8 = 18;
@@ -300,6 +346,9 @@ impl<'a> Reader<'a> {
     fn u64(&mut self) -> Result<u64, String> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
+    fn u128(&mut self) -> Result<u128, String> {
+        Ok((self.u64()? as u128) << 64 | self.u64()? as u128)
+    }
     fn list(&mut self) -> Result<Vec<u32>, String> {
         (0..self.u32()?).map(|_| self.u32()).collect()
     }
@@ -323,6 +372,9 @@ impl Entry {
         self.0.extend(n.to_le_bytes());
         self
     }
+    fn u128(self, n: u128) -> Self {
+        self.u64((n >> 64) as u64).u64(n as u64)
+    }
     fn list(self, l: &[u32]) -> Self {
         l.iter().fold(self.u32(l.len() as u32), |e, &n| e.u32(n))
     }
@@ -344,6 +396,10 @@ impl Db {
             log,
             cut: 0,
             fixed: None,
+            marks: Vec::new(),
+            rank: 0,
+            before: (0, Vec::new()),
+            own: false,
             generation: 0,
         }
     }
@@ -376,6 +432,16 @@ impl Db {
         let kind = r.u8()?;
         if kind >= entry::KEY {
             return self.load(kind, at + bytes.len() as u64, r);
+        }
+        if kind == entry::MARK {
+            self.marks.push((r.u128()?, at));
+            self.rank = r.u64()?;
+            let end = r.u64()?;
+            if end > 0 {
+                let old = (0..r.u32()?).map(|_| Ok((r.u128()?, r.u64()?)));
+                self.before = (end, old.collect::<Result<_, String>>()?);
+            }
+            return Ok(());
         }
         self.graph.begin(r.u64()?);
         let known =
@@ -686,8 +752,72 @@ impl Db {
 
     /// Starts an update at the present time.
     pub(crate) fn begin(&mut self) {
+        if !self.own && self.log.file.is_some() {
+            self.start_rank(self.rank + 1);
+        }
         let now = self.now();
         self.graph.begin(now);
+    }
+
+    /// Puts a new mark into the log.
+    fn start_rank(&mut self, rank: u64) {
+        let mark = random();
+        self.marks.push((mark, self.log.next()));
+        self.log.append(&Entry::new(entry::MARK).u128(mark).u64(rank).u64(0).0);
+        (self.rank, self.own) = (rank, true);
+    }
+
+    /// This database no longer follows another one.
+    pub(crate) fn promote(&mut self) -> io::Result<()> {
+        self.log.note_promotion()?;
+        self.start_rank((self.rank / PROMOTION + 1) * PROMOTION);
+        Ok(())
+    }
+
+    /// The mark in an entry, if it is one.
+    pub(crate) fn mark(entry: &[u8]) -> Option<Mark> {
+        let mut r = Reader(entry);
+        (r.u8() == Ok(entry::MARK)).then(|| r.u128().ok())?
+    }
+
+    /// The last mark and the end of the log.
+    pub(crate) fn place(&self) -> (Option<Mark>, u64) {
+        (self.marks.last().map(|m| m.0), self.log.size())
+    }
+
+    /// Compares a log with that last mark and that end with this one.
+    pub(crate) fn relation(&self, mark: Option<Mark>, end: u64) -> Relation {
+        let (old_end, old) = &self.before;
+        if mark.is_some() && end <= self.log.size() && last_mark(&self.marks, end) == mark {
+            Relation::Beginning
+        } else if mark.is_some() && end <= *old_end && last_mark(old, end) == mark {
+            Relation::Older
+        } else {
+            Relation::Unknown
+        }
+    }
+
+    /// Does what an entry of the log of another server says, and logs the same.
+    pub(crate) fn follow(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.own = false;
+        self.replay(self.log.next(), bytes)?;
+        self.log.append(bytes);
+        Ok(())
+    }
+
+    /// An empty database, whose log can [take over](Self::take_over) from the one here.
+    pub(crate) fn successor(&self) -> io::Result<Db> {
+        let log = self.log.successor()?;
+        Ok(Db { fixed: self.fixed, generation: self.generation + 1, ..Db::empty(log) })
+    }
+
+    /// Keeps the log under another name.
+    pub(crate) fn keep_log(&self, name: &str) -> io::Result<()> {
+        self.log.keep(name)
+    }
+
+    pub(crate) fn write_if_long(&mut self) -> io::Result<()> {
+        self.log.write_if_long()
     }
 
     /// What to tell the user.
@@ -999,8 +1129,8 @@ impl Db {
         if self.key(key.as_bytes()).is_some() {
             return Ok(false);
         }
-        let now = self.now();
-        self.graph.begin(now);
+        self.begin();
+        let now = self.graph.started();
         self.new_version(key.as_bytes())?;
         let entry = Entry::new(entry::EXPECT).u64(now);
         self.log.append(&entry.bytes(key.as_bytes()).0);
@@ -1255,6 +1385,7 @@ impl Db {
             ("graph_bytes", (self.graph.bytes() - self.graph.history_bytes()) as u64),
             ("history_bytes", self.graph.history_bytes() as u64),
             ("name_bytes", meta as u64),
+            ("log_rank", self.rank),
             ("log_bytes", self.log.size()),
         ]
     }
@@ -1271,9 +1402,9 @@ impl Db {
         self.log.file.as_ref().map_or(Ok(()), |file| file.sync_data())
     }
 
-    /// The log, and how much was ever written to it.
-    pub(crate) fn file(&self) -> (Option<Arc<std::fs::File>>, u64) {
-        (self.log.file.clone(), self.log.total)
+    /// The log, how much was ever written to it, and where it ends.
+    pub(crate) fn file(&self) -> (Option<Arc<std::fs::File>>, u64, u64) {
+        (self.log.file.clone(), self.log.total, self.log.size())
     }
 
     /// The graph below the keys. For tests and measurements.
@@ -1303,6 +1434,13 @@ impl Db {
     pub(crate) fn compacted(&self, keep: Option<u64>) -> io::Result<Db> {
         let cut = keep.map_or(0, |ms| self.graph.time(self.now().saturating_sub(ms))).max(self.cut);
         let mut log = self.log.successor()?;
+        if log.file.is_some() {
+            let old = &self.marks[self.marks.len().saturating_sub(MARKS)..];
+            let entry =
+                Entry::new(entry::MARK).u128(random()).u64(self.rank + 1).u64(self.log.size());
+            let entry = entry.u32(old.len() as u32);
+            log.append(&old.iter().fold(entry, |e, m| e.u128(m.0).u64(m.1)).0);
+        }
         let mut key_ids = vec![NONE; self.keys.len()];
         let mut n = 0;
         for k in (0..self.keys.len()).filter(|&k| !self.keys[k].erased()) {
@@ -1364,6 +1502,7 @@ impl Db {
         log.append(&long.iter().fold(entry, |e, l| e.u64(l.0).u64(l.1)).0);
         let mut new = Db { fixed: self.fixed, generation: self.generation + 1, ..Db::in_memory() };
         log.reread(|at, entry| new.replay(at, entry))?;
+        new.own = log.file.is_some();
         new.log = log;
         Ok(new)
     }

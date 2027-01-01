@@ -1,6 +1,6 @@
 [package]
 name = "cinderblock"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "A database that knows what everything is based on."
 authors = ["Harviel Arcilla"]
@@ -8,6 +8,11 @@ license = "Apache-2.0"
 repository = "https://github.com/HarvielArcilla/cinderblock"
 readme = "README.md"
 publish = false
+
+[dependencies]
+# For passwords, and for encrypted connections.
+argon2 = "0.6"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 
 [[bin]]
 name = "cinderblock"

@@ -60,7 +60,7 @@ fn large_changes_do_not_disturb_others() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = &listener.local_addr().unwrap().to_string();
     let db = Db::open(&dir).unwrap();
-    let config = Config { sync: Sync::EverySecond, keep: None, threads: 3 };
+    let config = Config { sync: Sync::EverySecond, threads: 3, ..Config::default() };
     std::thread::spawn(move || serve(listener, db, config));
     let mut a = Client::new(address);
     // 200,000 items that all rest on `root`. Some have a late basis on `other`.

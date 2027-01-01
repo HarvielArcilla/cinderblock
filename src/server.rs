@@ -1,16 +1,21 @@
 //! A server that speaks the Redis protocol, so any Redis client can use it.
 //!
-//! There is no authentication or encryption. Listen only where every client is trusted.
+//! Without users, everyone who can connect can do everything.
 
 use crate::db::{Command, Done, Task};
+use crate::follow::{self, Followers, Leader};
 use crate::graph::{Graph, SMALL};
+use crate::metrics::{self, Metrics};
+use crate::net::{self, Stream, Target};
 use crate::plan::{Host, Plan};
 use crate::protocol::{array, error, int, parse, text, NOTHING, OK};
+use crate::users::{Need, Role, User, Users};
 use crate::{time, Change, Db, Error};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -26,7 +31,7 @@ pub enum Sync {
 /// Commands from one client that are read before the first one runs.
 const BATCH: usize = 1024;
 /// How long commands of one client run before others get a turn.
-const TURN: Duration = Duration::from_micros(500);
+pub(crate) const TURN: Duration = Duration::from_micros(500);
 /// Items whose names are written before others get a turn.
 const NAMES: usize = 4096;
 /// How much may have changed since a plan was made for it to take effect at once.
@@ -35,9 +40,11 @@ const TOUCHED: usize = 500;
 const GROUP: usize = 1 << 30;
 /// The most lines of an explanation or a history.
 const LINES: usize = 1000;
+/// What a client can send, and how long it can take, before it has logged in.
+const STRANGER: (usize, Duration) = (1 << 16, Duration::from_secs(10));
 
 /// How the server runs.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Config {
     /// When a change is saved.
     pub sync: Sync,
@@ -45,30 +52,66 @@ pub struct Config {
     pub keep: Option<u64>,
     /// How many cores work on a large change.
     pub threads: usize,
+    /// The file with the users. Without it, everyone can do everything.
+    pub users: Option<PathBuf>,
+    /// The files with the certificate and the key for encrypted connections.
+    pub tls: Option<(PathBuf, PathBuf)>,
+    /// The server whose log this one copies.
+    pub leader: Option<Target>,
+    /// How many followers have to save a change before the client hears that it succeeded.
+    pub confirm: usize,
+    /// The most connections.
+    pub clients: usize,
+    /// Where to answer requests for metrics.
+    pub metrics: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            sync: Sync::Always,
+            keep: None,
+            threads: 1,
+            users: None,
+            tls: None,
+            leader: None,
+            confirm: 0,
+            clients: 10_000,
+            metrics: None,
+        }
+    }
 }
 
 #[derive(Default)]
-struct Saved {
+pub(crate) struct Saved {
     /// The log is saved up to here.
-    to: u64,
-    /// What has been handed to the operating system, and in which file.
-    written: u64,
-    file: Option<Arc<std::fs::File>>,
+    pub to: u64,
+    /// What has been handed to the operating system, in which file, and where that ends.
+    pub written: u64,
+    pub file: Option<Arc<std::fs::File>>,
+    pub end: u64,
     busy: bool,
 }
 
-struct Shared {
-    db: RwLock<Db>,
+pub(crate) struct Shared {
+    pub db: RwLock<Db>,
     /// Whoever changes the database holds this first, so that `COMPACT` can keep out changes
     /// while reads go on.
-    writer: Mutex<()>,
+    pub writer: Mutex<()>,
     /// Whoever compacts or makes a large change takes this before anything else.
     large: Turn,
     /// Clients that wait for the database.
-    waiting: AtomicUsize,
-    saved: Mutex<Saved>,
-    changed: Condvar,
-    config: Config,
+    pub waiting: AtomicUsize,
+    pub saved: Mutex<Saved>,
+    pub changed: Condvar,
+    pub config: Config,
+    /// Whether this server copies another one. Then it makes no changes itself.
+    pub following: AtomicBool,
+    pub leader: Leader,
+    pub followers: Followers,
+    pub metrics: Metrics,
+    users: Option<Users>,
+    tls: Option<RwLock<Arc<rustls::ServerConfig>>>,
 }
 
 /// Lets one large change in at a time. Unlike with a lock, another thread can end it.
@@ -78,7 +121,7 @@ struct Turn {
     free: Condvar,
 }
 /// Ends the turn when it is dropped.
-struct Mine(Arc<Shared>);
+pub(crate) struct Mine(Arc<Shared>);
 impl Drop for Mine {
     fn drop(&mut self) {
         *self.0.large.taken.lock().unwrap() = false;
@@ -86,7 +129,7 @@ impl Drop for Mine {
     }
 }
 /// Also returns whether it had to wait.
-fn turn(shared: &Arc<Shared>) -> (Mine, bool) {
+pub(crate) fn turn(shared: &Arc<Shared>) -> (Mine, bool) {
     let mut taken = shared.large.taken.lock().unwrap();
     let waits = *taken;
     while *taken {
@@ -196,20 +239,104 @@ fn change_largely(shared: &Arc<Shared>, command: &Command) -> Result<Changed, Er
 
 /// Ends the server. Memory no longer matches the disk, so going on would promise changes
 /// that are lost.
-fn stop(why: impl std::fmt::Display) -> ! {
+pub(crate) fn stop(why: impl std::fmt::Display) -> ! {
     eprintln!("cannot save, stopping: {why}");
     std::process::exit(1);
 }
 
 impl Shared {
     /// Says how far the log has been written. Called while nobody else can change it.
-    fn wrote(&self, db: &Db) {
+    pub fn wrote(&self, db: &Db) {
         let mut saved = self.saved.lock().unwrap();
-        (saved.file, saved.written) = db.file();
+        (saved.file, saved.written, saved.end) = db.file();
+        if self.followers.sending.load(SeqCst) > 0 {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Waits until everything written so far is as safe as the configuration says. Returns `false` if
+    /// too few followers confirmed it in time.
+    fn secure(&self) -> bool {
+        if self.config.sync == Sync::Always {
+            self.save();
+        }
+        if self.config.confirm == 0 || self.following.load(SeqCst) {
+            return true;
+        }
+        let to = self.saved.lock().unwrap().written;
+        let good = self.followers.wait(to, self.config.confirm);
+        if !good {
+            self.metrics.unconfirmed.fetch_add(1, Relaxed);
+        }
+        good
+    }
+
+    /// How many bytes the log of the leader has more.
+    pub fn lag(&self) -> u64 {
+        self.leader.end.load(SeqCst).saturating_sub(self.saved.lock().unwrap().end)
+    }
+
+    /// Whether this server should get questions.
+    pub fn is_ready(&self) -> bool {
+        let l = &self.leader;
+        !self.following.load(SeqCst) || l.connected.load(SeqCst) && !l.copying.load(SeqCst)
+    }
+
+    /// Reads the files with users and certificates again from time to time.
+    fn refresh(&self) {
+        let mut last = [String::new(), String::new()];
+        let mut tell = |i: usize, e: Option<String>| {
+            let e = e.unwrap_or_default();
+            if e != last[i] && !e.is_empty() {
+                eprintln!("still using what was there before: {e}");
+            }
+            last[i] = e;
+        };
+        let when = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let mut times = self.config.tls.as_ref().map(|(c, k)| (when(c), when(k)));
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some(users) = &self.users {
+                tell(0, users.refresh().err());
+            }
+            if let (Some((c, k)), Some(tls)) = (&self.config.tls, &self.tls) {
+                let now = Some((when(c), when(k)));
+                if now != times {
+                    match net::identity(c, k) {
+                        Ok(new) => {
+                            *tls.write().unwrap() = new;
+                            times = now;
+                            tell(1, None);
+                        }
+                        Err(e) => tell(1, Some(e.to_string())),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lets this server make changes. It no longer follows.
+    fn promote(&self) -> Result<(), String> {
+        let _writer = self.writer.lock().unwrap();
+        if !self.following.load(SeqCst) {
+            return Err("this server does not follow another one".into());
+        }
+        if self.leader.copying.load(SeqCst) {
+            let why = "this server is getting a full copy, and has only old data until then";
+            return Err(why.into());
+        }
+        let mut db = self.db.write().unwrap();
+        db.promote().map_err(|e| e.to_string())?;
+        db.graph_mut().small = SMALL;
+        db.write().unwrap_or_else(|e| stop(e));
+        self.wrote(&db);
+        self.following.store(false, SeqCst);
+        eprintln!("promoted: this server now makes changes itself");
+        Ok(())
     }
 
     /// Waits until everything written so far is saved. One client saves for all that wait.
-    fn save(&self) {
+    pub fn save(&self) {
         let mut saved = self.saved.lock().unwrap();
         let to = saved.written;
         while saved.to < to {
@@ -221,7 +348,9 @@ impl Shared {
             let end = saved.written;
             saved.busy = true;
             drop(saved);
+            let start = Instant::now();
             file.sync_data().unwrap_or_else(|e| stop(e));
+            self.metrics.saves.add(1, start.elapsed());
             saved = self.saved.lock().unwrap();
             saved.to = saved.to.max(end);
             saved.busy = false;
@@ -233,6 +362,11 @@ impl Shared {
     fn compact(self: &Arc<Shared>, keep: Option<u64>) -> io::Result<()> {
         let _mine = turn(self);
         let _writer = self.writer.lock().unwrap();
+        let start = Instant::now();
+        // Followers have to get the new log in full, so they cannot confirm the old one any more.
+        if !self.secure() {
+            return Err(io::Error::other("too few followers have confirmed all changes"));
+        }
         self.save();
         let new = self.db.read().unwrap().compacted(keep)?;
         let mut db = self.db.write().unwrap();
@@ -242,15 +376,30 @@ impl Shared {
         db.take_over().unwrap_or_else(|e| stop(e));
         self.wrote(&db);
         self.saved.lock().unwrap().to = db.file().1;
+        self.followers.raise(db.file().1);
         drop(db);
         drop(old);
+        self.metrics.compactions.add(1, start.elapsed());
         Ok(())
     }
 }
 
 /// Serves clients until the process ends.
 pub fn serve(listener: TcpListener, mut db: Db, config: Config) -> io::Result<()> {
-    db.graph_mut().small = SMALL;
+    if config.leader.is_none() {
+        db.graph_mut().small = SMALL;
+    }
+    let users = match &config.users {
+        None => None,
+        Some(path) => Some(
+            Users::open(path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?,
+        ),
+    };
+    let tls = match &config.tls {
+        None => None,
+        Some((certificate, key)) => Some(RwLock::new(net::identity(certificate, key)?)),
+    };
+    let metrics = config.metrics.as_ref().map(TcpListener::bind).transpose()?;
     let shared = Arc::new(Shared {
         db: RwLock::new(db),
         writer: Mutex::new(()),
@@ -258,10 +407,28 @@ pub fn serve(listener: TcpListener, mut db: Db, config: Config) -> io::Result<()
         waiting: AtomicUsize::new(0),
         saved: Mutex::default(),
         changed: Condvar::new(),
+        following: AtomicBool::new(config.leader.is_some()),
+        leader: Leader::default(),
+        followers: Followers::default(),
+        metrics: Metrics::default(),
+        users,
+        tls,
         config,
     });
     shared.wrote(&shared.db.read().unwrap());
-    if config.sync == Sync::EverySecond {
+    if let Some(listener) = metrics {
+        let shared = shared.clone();
+        std::thread::spawn(move || metrics::serve(listener, &shared));
+    }
+    if shared.users.is_some() || shared.tls.is_some() {
+        let shared = shared.clone();
+        std::thread::spawn(move || shared.refresh());
+    }
+    if let Some(leader) = shared.config.leader.clone() {
+        let shared = shared.clone();
+        std::thread::spawn(move || follow::run(&shared, &leader));
+    }
+    if shared.config.sync == Sync::EverySecond {
         let shared = shared.clone();
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(1));
@@ -269,15 +436,129 @@ pub fn serve(listener: TcpListener, mut db: Db, config: Config) -> io::Result<()
         });
     }
     for stream in listener.incoming() {
-        let shared = shared.clone();
-        let stream = stream?;
-        std::thread::spawn(move || client(stream, &shared));
+        // Running out of something, such as open files, is no reason to stop.
+        let Ok(stream) = stream else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        /// A connection that counts.
+        struct Here(Arc<Shared>);
+        impl Drop for Here {
+            fn drop(&mut self) {
+                self.0.metrics.clients.fetch_sub(1, Relaxed);
+            }
+        }
+        let many = shared.metrics.clients.fetch_add(1, Relaxed) >= shared.config.clients;
+        let here = Here(shared.clone());
+        if many {
+            let _ = (&stream).write_all(b"-ERR too many clients\r\n");
+            continue;
+        }
+        let _ = std::thread::Builder::new().spawn(move || welcome(stream, &here.0));
     }
     Ok(())
 }
 
-fn client(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
+fn welcome(stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
     stream.set_nodelay(true)?;
+    let tls = shared.tls.as_ref().map(|t| t.read().unwrap().clone());
+    if tls.is_some() || shared.users.is_some() {
+        stream.set_read_timeout(Some(STRANGER.1))?;
+    }
+    let mut stream = match tls {
+        Some(config) => net::accept(stream, config)?,
+        None => Stream::Plain(stream),
+    };
+    let end = client(&mut stream, shared);
+    stream.close();
+    end
+}
+
+/// Who is at the other end of a connection.
+struct Session {
+    user: Option<User>,
+    /// Of the file with the users.
+    version: u64,
+    /// `None` before the login.
+    role: Option<Role>,
+}
+
+impl Session {
+    fn new(shared: &Shared) -> Session {
+        let role = shared.users.is_none().then_some(Role::Admin);
+        Session { user: None, version: 0, role }
+    }
+
+    /// Looks whether the user can still do the same.
+    fn refresh(&mut self, shared: &Shared) {
+        let (Some(users), Some(user)) = (&shared.users, &self.user) else { return };
+        let version = users.version.load(Acquire);
+        if version != self.version {
+            self.version = version;
+            self.user = users.still(user);
+            self.role = self.user.as_ref().map(|u| u.role());
+        }
+    }
+
+    fn login(&mut self, shared: &Shared, words: &[&str]) -> Result<(), &'static str> {
+        let users = shared.users.as_ref().ok_or("this server has no users")?;
+        let (name, password) = match words {
+            [password] => ("default", password),
+            [name, password] => (*name, password),
+            _ => return Err("wrong arguments"),
+        };
+        let version = users.version.load(Acquire);
+        let Some(user) = users.login(name, password.as_bytes()) else {
+            shared.metrics.failed_logins.fetch_add(1, Relaxed);
+            return Err("wrong name or password");
+        };
+        (self.version, self.role, self.user) = (version, Some(user.role()), Some(user));
+        Ok(())
+    }
+
+    /// Says why a command is not possible, if it is not.
+    #[inline]
+    fn refuse(&self, shared: &Shared, input: &[u8], command: &[Range<usize>]) -> Option<String> {
+        if self.role == Some(Role::Admin) && !shared.following.load(Relaxed) {
+            return None;
+        }
+        let need = need(input, command);
+        match self.role {
+            None if need != Need::Nothing => Some("-NOAUTH log in first, with AUTH\r\n".into()),
+            Some(role) if !role.can(need) => Some("-NOPERM this user cannot do that\r\n".into()),
+            _ if shared.following.load(SeqCst) && changes(input, command) => {
+                let leader = shared.config.leader.as_ref().map_or("", |l| &l.address);
+                Some(format!("-READONLY this server follows {leader}\r\n"))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Whether a command changes something, in contrast to a dry run.
+fn changes(input: &[u8], command: &[Range<usize>]) -> bool {
+    matches!(need(input, command), Need::Write)
+        || matches!(&input[command[0].clone()].to_ascii_uppercase()[..], b"ERASE" | b"COMPACT")
+}
+
+fn need(input: &[u8], command: &[Range<usize>]) -> Need {
+    match &input[command[0].clone()].to_ascii_uppercase()[..] {
+        b"AUTH" => Need::Nothing,
+        b"REMOVE" => match read_change(input, command) {
+            Some((Command::Remove { dry: true, .. }, _)) => Need::Read,
+            _ => Need::Write,
+        },
+        b"ADD" | b"EXPECT" | b"RESTORE" | b"BEGIN" | b"COMMIT" | b"ABORT" => Need::Write,
+        b"ERASE" | b"COMPACT" | b"PROMOTE" => Need::Admin,
+        b"REPLICATE" | b"CONFIRM" => Need::Follow,
+        _ => Need::Read,
+    }
+}
+
+fn client(stream: &mut Stream, shared: &Arc<Shared>) -> io::Result<()> {
+    let mut session = Session::new(shared);
+    let arrived = Instant::now();
+    let mut patient = !(shared.tls.is_some() || shared.users.is_some());
     let (mut input, mut start, mut end) = (vec![0; 1 << 16], 0, 0);
     let (mut args, mut out) = (Vec::new(), Vec::new());
     // Between BEGIN and COMMIT, the changes so far.
@@ -302,25 +583,65 @@ fn client(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
                 }
             }
         }
+        session.refresh(shared);
         let mut at = 0;
         while at < commands.len() {
+            if let Some(why) = session.refuse(shared, &input, &commands[at]) {
+                out.extend(why.bytes());
+                at += 1;
+                continue;
+            }
             let kind = |c: &[Range<usize>]| match &input[c[0].clone()].to_ascii_uppercase()[..] {
                 b"ADD" | b"EXPECT" | b"REMOVE" | b"RESTORE" | b"ERASE" => 1,
                 b"COMPACT" => 2,
                 b"BEGIN" | b"COMMIT" | b"ABORT" => 3,
+                b"AUTH" | b"PROMOTE" | b"CONFIRM" | b"REPLICATE" => 4,
                 _ => 0,
             };
             let this = kind(&commands[at]);
-            if this == 3 || group.is_some() && this != 0 {
-                collect(shared, &mut group, &input, &commands[at], &mut out);
+            if this == 4 {
+                let name = input[commands[at][0].clone()].to_ascii_uppercase();
+                let words = words(&input, &commands[at]).unwrap_or_default();
                 at += 1;
+                let done = match (&name[..], &words[..]) {
+                    (b"AUTH", words) => session.login(shared, words).map_err(String::from),
+                    (b"PROMOTE", []) => shared.promote(),
+                    (b"CONFIRM", [id, end]) => match end.parse() {
+                        Ok(end) if shared.followers.confirm(id, end) => Ok(()),
+                        _ => Err("unknown follower".into()),
+                    },
+                    (b"REPLICATE", words) => {
+                        stream.write_all(&out)?;
+                        return follow::send(stream, shared, words);
+                    }
+                    _ => Err("wrong arguments".into()),
+                };
+                match done {
+                    Ok(()) => out.extend(OK),
+                    Err(why) => error(&mut out, why),
+                }
                 continue;
             }
-            let run = commands[at..].iter().take_while(|c| kind(c) == this).count();
+            if this == 3 || group.is_some() && this != 0 {
+                let start = Instant::now();
+                let before = group.is_some();
+                collect(shared, &mut group, &input, &commands[at], &mut out);
+                at += 1;
+                // After COMMIT.
+                if before && group.is_none() {
+                    shared.metrics.changes.add(1, start.elapsed());
+                    if !shared.secure() {
+                        return unconfirmed(stream);
+                    }
+                }
+                continue;
+            }
+            let may = |c: &[Range<usize>]| session.refuse(shared, &input, c).is_none();
+            let run = commands[at..].iter().take_while(|c| kind(c) == this && may(c)).count();
             let these = &commands[at..at + run];
             let mut ran = 0;
             while ran < run {
-                let start = Instant::now();
+                let (start, before) = (Instant::now(), ran);
                 let these = &these[ran..];
                 let on = |i: &usize| *i == 0 || start.elapsed() < TURN;
                 match this {
@@ -330,7 +651,7 @@ fn client(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
                         shared.waiting.fetch_sub(1, Relaxed);
                         let slow = (0..these.len()).take_while(on).find(|&i| {
                             ran += 1;
-                            !query(&db, &input, &these[i], &mut out)
+                            !query(shared, &db, &input, &these[i], &mut out)
                         });
                         drop(db);
                         if let Some(i) = slow {
@@ -359,10 +680,15 @@ fn client(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
                         compact(shared, &input, &these[0], &mut out);
                     }
                 }
+                let count = match this {
+                    0 => &shared.metrics.questions,
+                    _ => &shared.metrics.changes,
+                };
+                count.add((ran - before) as u64, start.elapsed());
             }
             // Also after a read, as what it saw may not be saved yet.
-            if shared.config.sync == Sync::Always {
-                shared.save();
+            if !shared.secure() {
+                return unconfirmed(stream);
             }
             at += run;
         }
@@ -371,7 +697,17 @@ fn client(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
             return stream.write_all(&out);
         }
         stream.write_all(&out)?;
+        stream.flush()?;
         out.clear();
+        if !patient && session.role.is_some() {
+            patient = true;
+            stream.socket().set_read_timeout(None)?;
+        }
+        if session.role.is_none()
+            && (end - start > STRANGER.0 || arrived.elapsed() > 3 * STRANGER.1)
+        {
+            return Ok(());
+        }
         if commands.len() == BATCH {
             continue;
         }
@@ -385,6 +721,13 @@ fn client(mut stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
             n => end += n,
         }
     }
+}
+
+/// Ends a connection, as nobody can tell whether the last changes will stay.
+fn unconfirmed(stream: &mut Stream) -> io::Result<()> {
+    let mut out = Vec::new();
+    error(&mut out, "too few followers confirmed in time. The change is here, but can be lost");
+    stream.write_all(&out)
 }
 
 /// The changes of a group that is not complete.
@@ -474,10 +817,6 @@ fn commit(shared: &Arc<Shared>, all: &Collected, out: &mut Vec<u8>) {
             array(out, 3);
             [&done.items, &done.void, &done.valid].iter().for_each(|l| db.reply(out, l));
         }
-    }
-    drop(db);
-    if shared.config.sync == Sync::Always {
-        shared.save();
     }
 }
 
@@ -693,7 +1032,13 @@ fn compact(shared: &Arc<Shared>, input: &[u8], command: &[Range<usize>], out: &m
 
 /// Runs a command that changes nothing. Returns `false` if it takes too long for one step, and
 /// nothing has happened.
-fn query(db: &Db, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) -> bool {
+fn query(
+    shared: &Shared,
+    db: &Db,
+    input: &[u8],
+    command: &[Range<usize>],
+    out: &mut Vec<u8>,
+) -> bool {
     let name = input[command[0].clone()].to_ascii_uppercase();
     let words = words(input, command).unwrap_or_default();
     // The last two words can give a time.
@@ -737,7 +1082,26 @@ fn query(db: &Db, input: &[u8], command: &[Range<usize>], out: &mut Vec<u8>) -> 
         (b"CHANGES", [item]) if at.is_none() => list(out, db.changes(item, since, LINES)),
         (b"USES", [_]) if at.is_none() && since.is_none() => return false,
         (b"INFO", []) => {
-            let lines: String = db.info().iter().map(|(k, v)| format!("{k}:{v}\r\n")).collect();
+            let mut lines: String = db.info().iter().map(|(k, v)| format!("{k}:{v}\r\n")).collect();
+            if shared.following.load(SeqCst) {
+                let l = &shared.leader;
+                let state = match (l.connected.load(SeqCst), l.copying.load(SeqCst)) {
+                    (false, _) => "no connection",
+                    (true, true) => "getting a full copy",
+                    (true, false) => "connected",
+                };
+                let leader = shared.config.leader.as_ref().map_or("", |l| &l.address);
+                let lag = shared.lag();
+                lines += &format!(
+                    "role:follower\r\nleader:{leader}\r\nstate:{state}\r\nlag_bytes:{lag}\r\n"
+                );
+            } else {
+                lines += "role:leader\r\n";
+            }
+            let written = shared.saved.lock().unwrap().written;
+            for (address, lag) in shared.followers.lags(written) {
+                lines += &format!("follower:{address}, {lag} bytes behind\r\n");
+            }
             text(out, &lines);
         }
         (b"PING", []) => out.extend(b"+PONG\r\n"),

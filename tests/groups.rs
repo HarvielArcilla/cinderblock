@@ -187,7 +187,7 @@ fn a_group_that_fails_changes_nothing() {
 fn groups_over_the_network() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let config = Config { sync: Sync::Always, keep: None, threads: 1 };
+    let config = Config { sync: Sync::Always, ..Config::default() };
     std::thread::spawn(move || serve(listener, Db::in_memory(), config));
     let ask = |s: &mut TcpStream, commands: &str, reply: &str| {
         s.write_all(commands.as_bytes()).unwrap();

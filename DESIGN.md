@@ -36,7 +36,7 @@ support. Loops need no separate algorithm.
 
 ### What is proved
 
-112 theorems in total, without `sorry` or additional axioms. The most important ones:
+135 theorems in total, without `sorry` or additional axioms. The most important ones:
 
 | Property | Theorem |
 |---|---|
@@ -106,6 +106,28 @@ Only one plan exists at a time. Compaction waits for it.
 
 Items that become void in the same round have the same time in the history. Items that return to their places share a time as well. Items that need new places get one each: with one place for a whole
 round, more bases were late, and 1.7 times as many items were voided in vain on a workload full of loops.
+
+## Replication
+
+A follower has the same log as its leader, byte by byte, up to some place ([`Replication.lean`](proofs/Cinderblock/Replication.lean)). A backup is the same without a server.
+
+- **Marks.** Before a process makes its first change, it writes a mark with a random number of 128 bits. So nobody else writes after the same mark. A follower that
+  connects tells its last mark and the length of its log. If the log of the leader has the same last mark before that place, the log of the follower is a beginning of it
+  (`one_mark_is_enough`, `follower_is_a_beginning`). The length alone is not enough (`length_is_not_enough`). The check
+  counts the marks that *begin* before that place, as a log can end in the middle of a mark of another one (`one_mark_is_enough_in_bytes`, `end_of_a_mark_is_not_enough`).
+- **What the model has:** servers start, write, lose any part of the end of their logs, continue, copy and compact, in any order (`reached_good`). It assumes that the numbers
+  are new, and that nobody changes bytes.
+- **If the marks differ,** the follower gets the full log. It uses its old data until the copy is complete. The first mark of a compacted log lists the marks of the log before. So the leader can
+  tell a follower that is only old from one that can have other changes. Only the latter keeps its old log.
+- **Changes do not wait for followers** without `--confirm`. The threads that send the log read the file, and never lock the database.
+- **Confirmations.** A follower saves the log, and then sends its length on a second connection. What a follower has confirmed is in its log at the same place
+  (`confirmed_is_kept`).
+- **Who takes over.** Each start, compaction and promotion begins a new rank, which is a number in the mark. The follower with the highest rank, and of these the one with the
+  longest log, has all that the compared followers confirmed (`furthest_has_all`). The longest log alone can lack changes, as a compaction makes logs shorter
+  (`longest_is_not_enough`). A promotion adds 1,000,000,000 to the rank, so that an old leader that starts again stays behind. The model has one leader at a time.
+- **Not done:** the automatic choice of a new leader. That needs an agreement of most servers, as in Raft. Until then, whoever promotes a follower has to stop the old leader.
+- **A compaction is not replicated.** The new log would have to be the same on all servers, but the times of large changes can differ by less than a millisecond. So followers get a
+  full copy.
 
 ## Optimizations
 
@@ -284,4 +306,5 @@ design. No difference in speed is expected.
 4. **History, compaction and erasure.** Done.
 5. **Large changes without a pause, on many cores.** Done.
 6. **Groups of changes.** Done.
-7. **Next:** a comparison with RDFox on a machine with many cores. Then taking away a single basis, and a way to mark a new version as equivalent. Then replication.
+7. **Replication, backup, users, encryption and monitoring.** Done.
+8. **Next:** a comparison with RDFox on a machine with many cores. Then taking away a single basis, and a way to mark a new version as equivalent. Then automatic failover.

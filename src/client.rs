@@ -1,7 +1,7 @@
 //! The command line for a server.
 
-use std::io::{self, BufRead, BufReader, IsTerminal, Write};
-use std::net::TcpStream;
+use crate::net::{command, Target};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 enum Reply {
     Line(String),
@@ -97,23 +97,18 @@ fn split(line: &str) -> Option<Vec<String>> {
 
 /// Sends one command, or everything from the standard input if there is none. Returns whether
 /// all went well.
-pub fn run(address: &str, command: &[String]) -> io::Result<bool> {
-    let mut stream = TcpStream::connect(address)?;
-    stream.set_nodelay(true)?;
-    let mut replies = BufReader::new(stream.try_clone()?);
+pub fn run(server: &Target, words: &[String]) -> io::Result<bool> {
+    let mut stream = server.connect(None)?;
     let mut good = true;
     let mut send = |words: &[String]| {
-        let mut bytes = format!("*{}\r\n", words.len()).into_bytes();
-        for w in words {
-            bytes.extend(format!("${}\r\n{w}\r\n", w.len()).bytes());
-        }
-        stream.write_all(&bytes)?;
-        let reply = read(&mut replies)?;
+        stream.get_mut().write_all(&command(words))?;
+        stream.get_mut().flush()?;
+        let reply = read(&mut stream)?;
         good &= !matches!(reply, Reply::Error(_));
         show(&reply, &mut io::stdout().lock())
     };
-    if !command.is_empty() {
-        send(command)?;
+    if !words.is_empty() {
+        send(words)?;
         return Ok(good);
     }
     let prompt = io::stdin().is_terminal();

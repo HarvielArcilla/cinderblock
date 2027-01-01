@@ -1,19 +1,20 @@
 # Cinderblock
 
 > [!WARNING]
-> **This is work in progress.** Version 0.6.0 has no authentication, no encryption and no replication. We know of no
+> **This is work in progress.** Version 0.7.0 has no automatic failover and no sharding. We know of no
 > production use. File formats and commands will change.
 
 Cinderblock is a database that records what each item is based on. When you remove or replace an item, each item that has
 no basis left becomes void. Nothing else changes. The reply tells you which items became void. Cinderblock also explains
 why, and it can answer the same questions for a time in the past.
 
-Cinderblock operates as a server with its own command line. You can also use it as a Rust library with no dependencies.
+Cinderblock operates as a server with its own command line. You can also use it as a Rust library. The library uses
+`rustls` for encryption and `argon2` for passwords.
 The server uses the Redis protocol (RESP2), so Redis clients for all languages can connect to it. You do not need Redis.
 
 ## Quick start
 
-1. Build the program:
+1. Build the program. You need Rust and a C compiler:
 
    ```console
    $ cargo build --release
@@ -79,6 +80,8 @@ This example does not show the replies to `ADD`.
 | `CHANGES item [SINCE time]` | The changes of the item, with their times and causes. The oldest change comes first. The maximum is 1,000 lines |
 | `USES item` | The items that are directly based on the item |
 | `BEGIN`, `COMMIT`, `ABORT` | Make many changes at the same time. Refer to [Groups of changes](#groups-of-changes) |
+| `AUTH name password` | Log in. Refer to [Users](#users) |
+| `PROMOTE` | A follower becomes the leader. Refer to [Replication](#replication) |
 | `COMPACT [KEEP duration]` | `OK`. This command makes the log shorter. Refer to [History](#history) |
 | `INFO`, `PING` | |
 
@@ -150,10 +153,107 @@ One removal can make millions of items void. During such a change, other clients
 
 To set the number of cores, use `--threads`.
 
+## Replication
+
+A follower is a server that copies the data of a different server, its leader. Followers answer questions, and can take over from the leader.
+
+```console
+$ cinderblock --dir a --listen 10.0.0.1:7500 --confirm 1
+$ cinderblock --dir b --listen 10.0.0.2:7500 --confirm 1 --follow 10.0.0.1:7500
+```
+
+- A follower refuses all changes, but it permits a dry run.
+- Its data can be older than the data of the leader. `INFO` shows the difference in bytes.
+- `--confirm 1` tells the leader to wait until one follower has saved a change. Only then does the client get the reply.
+- With `--confirm`, you do not lose a change that got a reply, if you do the steps below.
+- With `--sync everysec`, a follower confirms a change before the disk has it. A power failure of both servers can then lose the last second.
+- If too few followers confirm in 10 seconds, the client gets an error, and the connection ends. The change stays on the leader.
+- Without `--confirm`, a failure of the leader can lose the last changes.
+
+To replace a leader that failed:
+
+1. Make sure that the old leader does not operate. There is no automatic check for two leaders.
+2. Compare `log_rank` in the `INFO` of all followers. Select the follower with the largest number. If there is more than one, select the one with the
+   largest `log_bytes`. Do not use `log_bytes` alone, because `COMPACT` makes the log shorter.
+3. Send `PROMOTE` to this follower.
+4. Start the other servers again, with the address of the new leader in `--follow`.
+
+- With `--confirm 1`, you must compare all followers. With `--confirm 2`, one follower can be missing, and so on. Otherwise you can lose changes.
+- An old leader can have changes that the new leader does not have. If it becomes a follower, it gets a full copy of the new data. It keeps its old
+  log in the same directory, as `log.kept-` and a time.
+- `PROMOTE` writes a file with the name `promoted` in the directory. While this file is there, the server does not start with `--follow`. Delete the file
+  if this server must follow again.
+- A kept log can contain data that you erased. Delete it when you do not need it.
+- After `COMPACT` on the leader, each follower gets a full copy. With `--confirm`, new changes must wait for that copy.
+- A very large removal stops a follower until it is complete. On the leader, other clients can continue.
+
+## Backup
+
+```console
+$ cinderblock backup --connect 10.0.0.1:7500 --to /backups/cinderblock
+```
+
+- You can make a backup while the server operates. Clients do not have to wait.
+- If the directory has a backup already, the command adds only the new data. After a `COMPACT`, it makes a full copy.
+- To use a backup, copy the directory and start a server with `--dir`.
+
+## Users
+
+Without `--users`, each client can do everything. To add a user, add a line to a file:
+
+```console
+$ cinderblock user ann write >> users
+$ cinderblock --users users
+$ CINDERBLOCK_PASSWORD=... cinderblock cli --user ann
+```
+
+`cinderblock user` reads the password from the keyboard. The file contains only a hash of it (Argon2id).
+
+| Role | Permitted |
+|---|---|
+| `read` | Questions and dry runs |
+| `write` | Also changes, but not `ERASE` |
+| `admin` | All commands |
+| `follow` | Questions, dry runs, and copies of the data: for followers and backups |
+
+- The server reads the file again when it changes. If you delete a user or change a password, open connections of that user lose their
+  permissions after approximately one second.
+- A role applies to all items. You cannot give permissions for specified items.
+- A follower or a backup gets its name from `--user`, and its password from `CINDERBLOCK_PASSWORD`.
+
+## Encryption
+
+```console
+$ cinderblock --tls-cert server.pem --tls-key server.key
+$ cinderblock cli --connect db.example.com:7500 --trust ca.pem
+```
+
+- With these options, the server accepts only encrypted connections (TLS 1.2 and 1.3).
+- `--trust` gives the file with the certificates that you trust. Use it also with `backup` and `--follow`.
+- The server reads the certificate again when it changes.
+- The data on the disk is not encrypted. Use an encrypted disk.
+
+## Monitoring
+
+`--metrics 127.0.0.1:9100` starts an HTTP server with three pages:
+
+| Page | Contents |
+|---|---|
+| `/metrics` | Numbers for Prometheus: size, commands, time, logins that failed, and the lag of followers |
+| `/health` | `200` if the database answers |
+| `/ready` | `200` if the server is ready for questions. A follower is not ready without a leader, or during a full copy |
+
+These pages have no login. Let only your monitoring system connect to this address.
+
 ## Correctness
 
-- We proved the algorithm in Lean ([`proofs/`](proofs/Cinderblock/Engine.lean), 112 theorems). After each update, exactly the
+- We proved the algorithm in Lean ([`proofs/`](proofs/Cinderblock/Engine.lean), 135 theorems). After each update, exactly the
   correct items are valid. This is also true if items are based on each other in loops.
+- We proved the rule for replication as well. Before a follower continues, the leader compares only one mark in the two logs. If the marks are equal, the log
+  of the follower is the beginning of the log of the leader. This is true after all sequences of failures in the model.
+  We also proved that the follower with the highest rank, and then the longest log, has all changes that the compared followers confirmed.
+- We killed servers at random times in 480 rounds, and removed the ends of some logs. Clients got a reply for 42,532 changes. After
+  each failover, all of these changes were there.
 - We also proved that the number of cores and the sequence of steps do not change the result. The correction of a plan is exact
   ([`Rounds.lean`](proofs/Cinderblock/Rounds.lean)).
 - The proofs are about the algorithm. The Rust code is tested, but it is not proved.
@@ -305,10 +405,29 @@ became void. At the same time, a second client read items, and a third client ad
 | Restore, with a list of all names | 1.6 s | 14 ms | 16 ms | 1,112 ms |
 | Removal, with a list of all names | 1.5 s | 13 ms | 16 ms | 1,066 ms |
 
+- These measurements are from version 0.6.0. In a later run on a slower day of the same machine, the longest waits were 24 ms in version 0.7.0 and
+  29 ms in version 0.6.0.
 - The column "Time" is for a change without other clients. With two other clients on the 2 cores, the changes needed 0.9 to 5.6 seconds.
 - The other columns show the longest wait of both runs. For version 0.3.0, there was one run.
 - If a client is alone, some large changes need more time than in version 0.3.0. For Rust packages, removals of 1,000 or more
   items needed 1.2 to 1.4 times more time. This is the cost of the plan, which lets other clients continue.
+
+### Replication, users and encryption
+
+With these functions off, we found no difference in speed between version 0.7.0 and version 0.6.0. We compared them in alternating runs, with 1 to 64
+clients. This table shows the median times for one client when a function is on, in the first of two runs:
+
+| | `VALID` | `ADD`, `--sync everysec` | `ADD`, `--sync always` |
+|---|---|---|---|
+| All off | 31 us | 35 us | 117 us |
+| Users | 33 us | 35 us | 101 us |
+| Encryption | 42 us | 41 us | 113 us |
+| One follower with `--confirm 1` | 37 us | 101 us | 192 us |
+
+- A login needed approximately 30 ms. This is intentional: it makes it slow to guess passwords.
+- The follower used the same 2 cores and the same disk. We did not measure with a real network between the servers.
+- With 1 million items, a new follower had a full copy after 1.1 s. During this time, no read on the leader needed more than 2.2 ms.
+- A change was visible on the follower after 0.13 ms (median). A backup of 66 MB needed 0.1 s.
 
 ### Size
 
@@ -371,7 +490,10 @@ To run the benchmark:
 - A group of changes cannot read. There is no transaction that reads an item and then changes other items.
 - A group is always one step. If a very large number of items become void, other clients must wait for all of it.
 - There is no search function and no list of all items.
-- There is no authentication, no encryption, no replication and no sharding.
+- There is no sharding.
+- There is no automatic failover. A person or a different program must promote a follower, and make sure that there is only one leader.
+- There is no record of which user made a change.
+- Version 0.6.0 cannot read a log that version 0.7.0 changed.
 
 **Size and speed**
 

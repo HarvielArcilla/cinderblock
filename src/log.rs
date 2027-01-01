@@ -8,8 +8,11 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"CINDER02";
-const HEAD: u64 = 8;
+pub(crate) const MAGIC: &[u8; 8] = b"CINDER02";
+pub(crate) const HEAD: u64 = 8;
+
+/// The name of a file that a promotion leaves.
+pub(crate) const PROMOTED: &str = "promoted";
 
 /// `TABLES[n]` is for a byte that `n` more bytes follow.
 const TABLES: [[u32; 256]; 8] = {
@@ -38,7 +41,7 @@ const TABLES: [[u32; 256]; 8] = {
     t
 };
 
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let (eights, rest) = bytes.as_chunks::<8>();
     let mut c = !0u32;
     for e in eights {
@@ -153,6 +156,23 @@ impl Log {
         Ok(())
     }
 
+    /// Keeps the file under another name, also once another log has taken over.
+    pub fn keep(&self, name: &str) -> io::Result<()> {
+        if self.file.is_some() {
+            std::fs::hard_link(self.dir.join("log"), self.dir.join(name))?;
+        }
+        Ok(())
+    }
+
+    /// Leaves a note that this server was promoted, so that nobody lets it follow by mistake.
+    pub fn note_promotion(&self) -> io::Result<()> {
+        if self.file.is_some() {
+            std::fs::write(self.dir.join(PROMOTED), "This server took over from its leader.\n")?;
+            File::open(&self.dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     /// Adds an entry.
     pub fn append(&mut self, entry: &[u8]) {
         self.waiting.extend((entry.len() as u32).to_le_bytes());
@@ -201,7 +221,7 @@ impl Log {
 }
 
 /// Reads entries until `size`, and returns where the last whole one ends.
-fn read(
+pub(crate) fn read(
     mut input: impl Read,
     size: u64,
     name: &str,
